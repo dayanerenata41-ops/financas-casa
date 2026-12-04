@@ -243,6 +243,8 @@ ICONS.Monitor = [['rect', { x: 2, y: 3, width: 20, height: 14, rx: 2 }], ['line'
 ICONS.Settings = [['path', { d: 'M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z' }], ['circle', { cx: 12, cy: 12, r: 3 }]];
 ICONS.Eye = [['path', { d: 'M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z' }], ['circle', { cx: 12, cy: 12, r: 3 }]];
 ICONS.Type = [['polyline', { points: '4 7 4 4 20 4 20 7' }], ['line', { x1: 9, y1: 20, x2: 15, y2: 20 }], ['line', { x1: 12, y1: 4, x2: 12, y2: 20 }]];
+ICONS.ArrowLeftRight = [['path', { d: 'M8 3 4 7l4 4' }], ['path', { d: 'M4 7h16' }], ['path', { d: 'm16 21 4-4-4-4' }], ['path', { d: 'M20 17H4' }]];
+ICONS.Undo = [['path', { d: 'M9 14 4 9l5-5' }], ['path', { d: 'M4 9h10.5a5.5 5.5 0 0 1 0 11H11' }]];
 
 function Icon({ name, size = 16, className = '', style }) {
   if (name === 'Loader2') {
@@ -793,6 +795,199 @@ async function lerArquivoExtrato(file) {
   return XLSX.utils.sheet_to_json(sheet, { header: 1, raw: false, dateNF: 'yyyy-mm-dd', defval: '' });
 }
 
+/* ------------------------ Conta corrente (extrato OFX) ------------------------ */
+
+// Mês em que o lançamento conta (gestão por caixa). Sem "mesRef", vale o mês da data.
+const mesDe = (t) => t.mesRef || (t.data || '').slice(0, 7);
+const somarMeses = (mk, n) => {
+  const [a, m] = mk.split('-').map(Number);
+  const d = new Date(a, m - 1 + n, 1);
+  return monthKey(d.getFullYear(), d.getMonth() + 1);
+};
+const rotuloMes = (mk) => {
+  if (!mk) return '';
+  const [a, m] = mk.split('-');
+  return `${MESES[Number(m) - 1].slice(0, 3).toLowerCase()}/${a.slice(2)}`;
+};
+// Grava "mesRef" só quando for diferente do mês da data, para não poluir os lançamentos.
+const comMesRef = (l, mk) => {
+  const n = { ...l };
+  if (mk && mk !== (n.data || '').slice(0, 7)) n.mesRef = mk; else delete n.mesRef;
+  return n;
+};
+const diasEntre = (a, b) => Math.round(Math.abs(new Date(`${a}T12:00:00`) - new Date(`${b}T12:00:00`)) / 86400000);
+
+const BANCOS_BR = {
+  '001': 'Banco do Brasil', '033': 'Santander', '041': 'Banrisul', '070': 'BRB', '077': 'Inter', '084': 'Uniprime',
+  '102': 'XP', '104': 'Caixa', '133': 'Cresol', '197': 'Stone', '208': 'BTG Pactual', '212': 'Original', '218': 'BS2',
+  '237': 'Bradesco', '260': 'Nubank', '290': 'PagBank', '318': 'BMG', '323': 'Mercado Pago', '336': 'C6 Bank',
+  '341': 'Itaú', '348': 'XP', '380': 'PicPay', '403': 'Cora', '422': 'Safra', '536': 'Neon', '623': 'Pan',
+  '655': 'Votorantim', '735': 'Neon', '746': 'Modal', '748': 'Sicredi', '756': 'Sicoob',
+};
+
+function ofxCampo(bloco, tag) {
+  const m = bloco.match(new RegExp(`<${tag}>([^<\\r\\n]*)`, 'i'));
+  return m ? m[1].trim() : '';
+}
+function ofxData(v) {
+  const m = String(v || '').match(/^(\d{4})(\d{2})(\d{2})/);
+  return m ? `${m[1]}-${m[2]}-${m[3]}` : '';
+}
+function ofxValor(v) {
+  let s = String(v || '').trim().replace(/\s/g, '');
+  if (s.includes(',') && s.includes('.')) s = s.replace(/\./g, '').replace(',', '.');
+  else if (s.includes(',')) s = s.replace(',', '.');
+  const n = parseFloat(s);
+  return Number.isNaN(n) ? 0 : n;
+}
+function ofxTexto(s) {
+  return String(s || '')
+    .replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Lê um extrato OFX (versão 1 SGML ou 2 XML) de conta corrente.
+function interpretarOfx(texto) {
+  if (!/<OFX>/i.test(texto)) throw new Error('nao-ofx');
+  if (!/<STMTRS>/i.test(texto)) throw new Error(/<CCSTMTRS>/i.test(texto) ? 'cartao' : 'sem-conta');
+  const org = ofxCampo(texto, 'ORG');
+  return texto.split(/<STMTRS>/i).slice(1).map((pedaco) => {
+    const fim = pedaco.search(/<\/STMTRS>/i);
+    const bloco = fim >= 0 ? pedaco.slice(0, fim) : pedaco;
+    const bancoId = ofxCampo(bloco, 'BANKID').replace(/\D/g, '');
+    const agencia = ofxCampo(bloco, 'BRANCHID');
+    const conta = ofxCampo(bloco, 'ACCTID');
+    const ledger = bloco.match(/<LEDGERBAL>([\s\S]*?)(<\/LEDGERBAL>|<AVAILBAL>|$)/i);
+    const saldo = ledger && ofxCampo(ledger[1], 'BALAMT') !== '' ? ofxValor(ofxCampo(ledger[1], 'BALAMT')) : null;
+    const saldoData = ledger ? ofxData(ofxCampo(ledger[1], 'DTASOF')) : '';
+    const lista = bloco.match(/<BANKTRANLIST>([\s\S]*?)(<\/BANKTRANLIST>|$)/i);
+    const transacoes = (lista ? lista[1] : bloco).split(/<STMTTRN>/i).slice(1).map((t) => {
+      const f = t.search(/<\/STMTTRN>/i);
+      const tb = f >= 0 ? t.slice(0, f) : t;
+      const nome = ofxTexto(ofxCampo(tb, 'NAME'));
+      const memo = ofxTexto(ofxCampo(tb, 'MEMO'));
+      let descricao = memo || nome;
+      if (nome && memo && !memo.toLowerCase().includes(nome.toLowerCase()) && !nome.toLowerCase().includes(memo.toLowerCase())) descricao = `${nome} · ${memo}`;
+      return {
+        fitid: ofxCampo(tb, 'FITID'),
+        data: ofxData(ofxCampo(tb, 'DTPOSTED')),
+        valor: Math.round(ofxValor(ofxCampo(tb, 'TRNAMT')) * 100) / 100,
+        descricao: descricao || 'Sem descrição',
+      };
+    }).filter((t) => t.data && t.valor !== 0);
+    const datas = transacoes.map((t) => t.data).sort();
+    const banco = BANCOS_BR[bancoId.padStart(3, '0').slice(-3)] || org || (bancoId ? `Banco ${bancoId}` : 'Conta');
+    return {
+      chave: `${bancoId.replace(/^0+/, '')}|${agencia.replace(/\D/g, '').replace(/^0+/, '')}|${conta.replace(/[^0-9a-z]/gi, '').replace(/^0+/, '')}`,
+      banco, agencia, conta, saldo, saldoData: saldoData || datas[datas.length - 1] || '',
+      inicio: datas[0] || '', fim: datas[datas.length - 1] || '', transacoes,
+    };
+  });
+}
+
+async function lerArquivoOfx(file) {
+  const buf = await file.arrayBuffer();
+  let texto;
+  try { texto = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch (e) { texto = new TextDecoder('windows-1252').decode(buf); }
+  return interpretarOfx(texto);
+}
+
+function similaridadeTexto(a, b) {
+  const pa = new Set(normalizarDescricao(a).split(' ').filter((w) => w.length > 2));
+  const pb = new Set(normalizarDescricao(b).split(' ').filter((w) => w.length > 2));
+  if (!pa.size || !pb.size) return 0;
+  let comum = 0;
+  pa.forEach((w) => { if (pb.has(w)) comum += 1; });
+  return comum / Math.min(pa.size, pb.size);
+}
+
+const PARECE_FATURA = /fatura|cart[aã]o|cartao|card|pgto ?fat|pag ?fat/i;
+
+// Faturas do cartão já lançadas em Contas a Pagar (uma linha por categoria), agrupadas pelo mês.
+function faturasEmAberto(lancamentos) {
+  const mapa = {};
+  lancamentos.forEach((l) => {
+    if (l.tipo !== 'pagar' || l.extratoId) return;
+    let mk = null;
+    if (l.grupoCartao) mk = l.grupoCartao.mk;
+    else if (/^Cartão - /.test(l.descricao || '')) mk = l.data.slice(0, 7);
+    if (!mk) return;
+    if (!mapa[mk]) mapa[mk] = { mk, itens: [], total: 0 };
+    mapa[mk].itens.push(l);
+    mapa[mk].total = Math.round((mapa[mk].total + l.valor) * 100) / 100;
+  });
+  return mapa;
+}
+
+// Sugestão de categoria e descrição para um movimento novo do extrato.
+function sugestaoParaNovo(item, aprendizado, lancamentos) {
+  const tipo = item.valor < 0 ? 'pagar' : 'receber';
+  const lista = tipo === 'pagar' ? CATEGORIAS_PAGAR : CATEGORIAS_RECEBER;
+  const chave = normalizarDescricao(item.descricao);
+  const aprendida = aprendizado && aprendizado[chave];
+  if (aprendida && lista.includes(aprendida.categoria)) return { categoria: aprendida.categoria, descricao: aprendida.descricao || item.descricao, origem: 'aprendida' };
+  const anterior = [...lancamentos].reverse().find((l) => l.tipo === tipo && chave && normalizarDescricao(l.descricao) === chave && lista.includes(l.categoria));
+  if (anterior) return { categoria: anterior.categoria, descricao: anterior.descricao, origem: 'historico' };
+  const se = (re, cat) => (re.test(item.descricao) && lista.includes(cat) ? cat : null);
+  const porRegra = se(/mesma titularidade|entre contas|transf.*propria|conta propria/i, 'Desconsiderar')
+    || (tipo === 'receber' ? (se(/estorno|devolu/i, 'Estornos') || se(/resgate/i, 'Resgates'))
+      : (se(/aplica[cç][aã]o|cdb|tesouro|invest/i, 'Investimentos') || (() => {
+        const r = REGRAS_CATEGORIA.find((x) => x.padrao.test(item.descricao || ''));
+        return r && lista.includes(r.categoria) ? r.categoria : null;
+      })()));
+  return { categoria: porRegra || '', descricao: item.descricao, origem: porRegra ? 'regra' : '' };
+}
+
+// Para cada movimento pendente do extrato, procura o que já está lançado (mesmo valor e data próxima),
+// a fatura do cartão que soma o mesmo valor, ou sugere um lançamento novo.
+function sugerirConciliacoes(pendentes, lancamentos, aprendizado) {
+  const livres = lancamentos.filter((l) => !l.extratoId);
+  const faturas = Object.values(faturasEmAberto(lancamentos));
+  const usados = new Set();
+  const faturasUsadas = new Set();
+  const resultado = {};
+  [...pendentes].sort((a, b) => a.data.localeCompare(b.data)).forEach((item) => {
+    const tipo = item.valor < 0 ? 'pagar' : 'receber';
+    const valor = Math.abs(item.valor);
+    const candidatos = [];
+    livres.forEach((l) => {
+      if (l.tipo !== tipo || l.grupoCartao) return;
+      const dias = Math.min(diasEntre(l.data, item.data), l.mesRef ? diasEntre(`${l.mesRef}-01`, item.data) : 999);
+      const dif = Math.abs(l.valor - valor);
+      const exato = dif < 0.005;
+      const sim = similaridadeTexto(l.descricao, item.descricao);
+      if (exato && dias <= 20) candidatos.push({ lanc: l, exato, dias, sim, score: dias + (l.quitado ? 2 : 0) - sim * 10 });
+      else if (!exato && !l.quitado && dias <= 10 && dif <= Math.max(valor * 0.1, 1)) {
+        candidatos.push({ lanc: l, exato: false, dias, sim, score: 30 + dias + (dif / valor) * 50 - sim * 10 });
+      }
+    });
+    candidatos.sort((a, b) => a.score - b.score);
+    const faturasCand = tipo === 'pagar'
+      ? faturas
+        .map((f) => ({ ...f, diferenca: Math.round((valor - f.total) * 100) / 100, distancia: Math.abs((Number(f.mk.slice(0, 4)) * 12 + Number(f.mk.slice(5))) - (Number(item.data.slice(0, 4)) * 12 + Number(item.data.slice(5, 7)))) }))
+        .filter((f) => f.distancia <= 2)
+        .sort((a, b) => Math.abs(a.diferenca) - Math.abs(b.diferenca))
+      : [];
+    const pareceFatura = tipo === 'pagar' && PARECE_FATURA.test(item.descricao);
+    const novo = sugestaoParaNovo(item, aprendizado, lancamentos);
+
+    let acao = 'novo';
+    const exatoLivre = candidatos.find((c) => c.exato && !usados.has(c.lanc.id));
+    const faturaExata = faturasCand.find((f) => Math.abs(f.diferenca) <= 1 && !faturasUsadas.has(f.mk));
+    const aproximados = candidatos.filter((c) => !c.exato && !usados.has(c.lanc.id));
+    if (exatoLivre && !(faturaExata && pareceFatura)) acao = `lanc:${exatoLivre.lanc.id}`;
+    else if (faturaExata) acao = `fatura:${faturaExata.mk}`;
+    else if (aproximados.length === 1 || (aproximados.length > 1 && aproximados[0].sim > 0 && aproximados[0].sim > aproximados[1].sim)) acao = `lanc:${aproximados[0].lanc.id}`;
+    if (acao.startsWith('lanc:')) usados.add(acao.slice(5));
+    if (acao.startsWith('fatura:')) faturasUsadas.add(acao.slice(7));
+
+    resultado[item.id] = { tipo, candidatos, faturas: faturasCand, pareceFatura, novo, acao };
+  });
+  return resultado;
+}
+
 /* ------------------------------ Fonte ----------------------------------- */
 
 function GlobalStyle() {
@@ -992,7 +1187,7 @@ function gerarDatasRepeticao(inicio, frequencia, fim) {
   return datas;
 }
 
-function TransactionModal({ open, onClose, onSave, categorias, tipo, initial, modo }) {
+function TransactionModal({ open, onClose, onSave, categorias, tipo, initial, modo, contas = [] }) {
   const blank = {
     descricao: '', categoria: categorias[0], valor: '', data: todayStr(), quitado: false,
   };
@@ -1001,15 +1196,24 @@ function TransactionModal({ open, onClose, onSave, categorias, tipo, initial, mo
   const [recorrente, setRecorrente] = useState(false);
   const [frequencia, setFrequencia] = useState('mensal');
   const [dataFim, setDataFim] = useState('');
+  const [deslocMes, setDeslocMes] = useState(0); // mês de referência = mês da data + deslocamento
 
   useEffect(() => {
     if (open) {
       const valorTxt = (v) => String(Math.round((Number(v) || 0) * 100) / 100);
       if (modo === 'duplicar' && initial) {
-        setForm({ ...initial, valor: valorTxt(initial.valor), data: addMonthsToDateStr(initial.data, 1), quitado: false });
+        const { extratoId, pagoEm, ...semExtrato } = initial;
+        setForm({ ...semExtrato, valor: valorTxt(initial.valor), data: addMonthsToDateStr(initial.data, 1), quitado: false });
       } else {
         setForm(initial ? { ...initial, valor: valorTxt(initial.valor) } : blank);
       }
+      let desl = 0;
+      if (initial && initial.mesRef) {
+        const [a1, m1] = initial.mesRef.split('-').map(Number);
+        const [a0, m0] = initial.data.slice(0, 7).split('-').map(Number);
+        desl = (a1 * 12 + m1) - (a0 * 12 + m0);
+      }
+      setDeslocMes(desl);
       setRecorrente(false);
       setFrequencia('mensal');
       setDataFim('');
@@ -1030,9 +1234,10 @@ function TransactionModal({ open, onClose, onSave, categorias, tipo, initial, mo
 
   const submit = () => {
     if (!valid) return;
-    const { recorrenciaId, id, ...resto } = form;
+    const { recorrenciaId, id, extratoId, pagoEm, ...resto } = form;
     const base = editando ? { ...form, valor: Number(form.valor), tipo } : { ...resto, valor: Number(form.valor), tipo };
-    onSave(base, editando ? [form.data] : datas);
+    if (!base.contaId) delete base.contaId;
+    onSave({ ...base, _desloc: deslocMes }, editando ? [form.data] : datas);
   };
 
   const titulo = editando ? 'Editar lançamento' : modo === 'duplicar' ? 'Duplicar lançamento' : 'Novo lançamento';
@@ -1097,6 +1302,41 @@ function TransactionModal({ open, onClose, onSave, categorias, tipo, initial, mo
               />
             </div>
           </div>
+
+          <div className={`grid gap-3 ${contas.length > 0 ? 'grid-cols-2' : 'grid-cols-1'}`}>
+            <div>
+              <label className="text-xs font-medium text-slate-500">{recorrente ? 'Conta no mês (1ª data)' : 'Conta no mês de'}</label>
+              <select
+                value={deslocMes}
+                onChange={(e) => setDeslocMes(Number(e.target.value))}
+                className={`${inputCls} bg-card`}
+              >
+                {[...new Set([-1, 0, 1, 2, deslocMes])].sort((a, b) => a - b).map((n) => (
+                  <option key={n} value={n}>
+                    {form.data ? rotuloMes(somarMeses(form.data.slice(0, 7), n)) : n}{n === 0 ? ' (mês da data)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {contas.length > 0 && (
+              <div>
+                <label className="text-xs font-medium text-slate-500">Conta bancária</label>
+                <select
+                  value={form.contaId || ''}
+                  onChange={(e) => setForm({ ...form, contaId: e.target.value })}
+                  className={`${inputCls} bg-card`}
+                >
+                  <option value="">—</option>
+                  {contas.map((c) => <option key={c.id} value={c.id}>{c.nome}</option>)}
+                </select>
+              </div>
+            )}
+          </div>
+          {deslocMes !== 0 && (
+            <p className="text-[11px] text-slate-400 -mt-1">
+              Entra nos totais de {form.data ? rotuloMes(somarMeses(form.data.slice(0, 7), deslocMes)) : ''}, mesmo com data em {form.data ? rotuloMes(form.data.slice(0, 7)) : ''}.
+            </p>
+          )}
 
           <label className="flex items-center gap-2 text-sm text-slate-600 pt-1">
             <input
@@ -1642,7 +1882,7 @@ function CategoriasModal({ open, onClose, tipo, categorias, gerenciar }) {
   );
 }
 
-function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, onAdd, onEdit, onEditMany, onToggleQuitado, onDuplicate, onDelete, onDeleteMany, gerenciarCategorias }) {
+function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, contas = [], onAdd, onEdit, onEditMany, onToggleQuitado, onDuplicate, onDelete, onDeleteMany, gerenciarCategorias }) {
   const now = new Date();
   const p = `contas:${tipo}`;
   const [mes, setMes] = usePersistentState(`${p}:mes`, now.getMonth() + 1);
@@ -1658,6 +1898,7 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, onAdd, o
   const [filtroQuitadoCol, setFiltroQuitadoCol] = usePersistentState(`${p}:fQuitado`, []);
   const [valorMin, setValorMin] = usePersistentState(`${p}:vMin`, '');
   const [valorMax, setValorMax] = usePersistentState(`${p}:vMax`, '');
+  const [filtroContaCol, setFiltroContaCol] = usePersistentState(`${p}:fConta`, []);
   const [selecionados, setSelecionados] = useState([]);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState(null);
@@ -1680,7 +1921,7 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, onAdd, o
       const fim = dataFim || '9999-12-31';
       return doTipo.filter((t) => t.data >= ini && t.data <= fim);
     }
-    return doTipo.filter((t) => t.data.slice(0, 7) === mk);
+    return doTipo.filter((t) => mesDe(t) === mk);
   }, [doTipo, mk, modoFiltro, dataInicio, dataFim]);
 
   const filtrados = useMemo(() => {
@@ -1696,6 +1937,10 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, onAdd, o
     if (filtroQuitadoCol.length > 0) list = list.filter((t) => filtroQuitadoCol.includes(t.quitado ? rotuloQuitado[0] : rotuloQuitado[1]));
     if (valorMin !== '') list = list.filter((t) => t.valor >= Number(valorMin));
     if (valorMax !== '') list = list.filter((t) => t.valor <= Number(valorMax));
+    if (filtroContaCol.length > 0) {
+      const nomeDe = (t) => (t.contaId ? ((contas.find((c) => c.id === t.contaId) || {}).nome || 'Sem conta') : 'Sem conta');
+      list = list.filter((t) => filtroContaCol.includes(nomeDe(t)));
+    }
     const chave = {
       data: (t) => t.data,
       descricao: (t) => (t.descricao || '').toLowerCase(),
@@ -1703,6 +1948,7 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, onAdd, o
       valor: (t) => t.valor,
       status: (t) => getStatus(t),
       quitado: (t) => (t.quitado ? 1 : 0),
+      conta: (t) => ((contas.find((c) => c.id === t.contaId) || {}).nome || '~').toLowerCase(),
     }[ordem.col] || ((t) => t.data);
     const sinal = ordem.dir === 'desc' ? -1 : 1;
     return [...list].sort((a, b) => {
@@ -1711,7 +1957,7 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, onAdd, o
       return c * sinal || a.data.localeCompare(b.data);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doMes, categoriasSel, statusFiltro, busca, filtroStatusCol, filtroQuitadoCol, valorMin, valorMax, ordem]);
+  }, [doMes, categoriasSel, statusFiltro, busca, filtroStatusCol, filtroQuitadoCol, valorMin, valorMax, ordem, filtroContaCol, contas]);
 
   const resumoFiltro = useMemo(() => {
     const map = {};
@@ -1750,21 +1996,25 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, onAdd, o
   const toggleSel = (id) => setSelecionados((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
   const toggleTodos = () => setSelecionados(todosSelecionados ? [] : filtrados.map((t) => t.id));
 
-  const filtrosColunaAtivos = filtroStatusCol.length + filtroQuitadoCol.length + (valorMin !== '' ? 1 : 0) + (valorMax !== '' ? 1 : 0);
-  const limparFiltrosColuna = () => { setFiltroStatusCol([]); setFiltroQuitadoCol([]); setValorMin(''); setValorMax(''); };
+  const filtrosColunaAtivos = filtroStatusCol.length + filtroQuitadoCol.length + filtroContaCol.length + (valorMin !== '' ? 1 : 0) + (valorMax !== '' ? 1 : 0);
+  const limparFiltrosColuna = () => { setFiltroStatusCol([]); setFiltroQuitadoCol([]); setFiltroContaCol([]); setValorMin(''); setValorMax(''); };
 
   const openNew = () => { setEditing(null); setModoModal('novo'); setModalOpen(true); };
   const openEdit = (t) => { setEditing(t); setModoModal('editar'); setModalOpen(true); };
   const openDuplicar = (t) => { setEditing(t); setModoModal('duplicar'); setModalOpen(true); };
 
-  const handleSave = (data, datas) => {
+  const handleSave = (dados, datas) => {
+    const { _desloc, ...data } = dados;
+    const ajustar = (l) => comMesRef(l, somarMeses(l.data.slice(0, 7), _desloc || 0));
     if (modoModal === 'editar' && editing) {
-      onEdit({ ...editing, ...data });
+      const editado = ajustar({ ...editing, ...data });
+      if (!data.contaId) delete editado.contaId;
+      onEdit(editado);
     } else if (datas.length > 1) {
       const recorrenciaId = uid();
-      onAdd(datas.map((d) => ({ ...data, id: uid(), data: d, recorrenciaId })));
+      onAdd(datas.map((d) => ajustar({ ...data, id: uid(), data: d, recorrenciaId })));
     } else {
-      onAdd([{ ...data, id: uid(), data: datas[0] }]);
+      onAdd([ajustar({ ...data, id: uid(), data: datas[0] })]);
     }
     setModalOpen(false);
   };
@@ -1772,6 +2022,8 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, onAdd, o
   const corValor = tipo === 'pagar' ? 'text-red-500' : 'text-emerald-600';
   const statusValores = tipo === 'pagar' ? ['Pago', 'A pagar', 'Em atraso'] : ['Recebido', 'A receber', 'Em atraso'];
   const colProps = { ordem, onOrdenar: setOrdem };
+  const nomeConta = (id) => (contas.find((c) => c.id === id) || {}).nome || '';
+  const mostrarConta = contas.length > 0 || doTipo.some((t) => t.contaId);
 
   return (
     <div className="pb-24">
@@ -1919,6 +2171,7 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, onAdd, o
                     }}
                   />
                   <CabecalhoColuna {...colProps} label="Categoria" coluna="categoria" tipoDado="texto" valores={categorias} selecionados={categoriasSel} onFiltrar={setCategoriasSel} className="hidden sm:table-cell" />
+                  {mostrarConta && <CabecalhoColuna {...colProps} label="Conta" coluna="conta" tipoDado="texto" valores={[...contas.map((c) => c.nome), 'Sem conta']} selecionados={filtroContaCol} onFiltrar={setFiltroContaCol} className="hidden md:table-cell" />}
                   <CabecalhoColuna
                     {...colProps} label="Valor" coluna="valor" tipoDado="num" className="text-right"
                     extra={{
@@ -1961,9 +2214,22 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, onAdd, o
                         <div className="flex items-center min-w-0">
                           <span className="truncate">{t.descricao}</span>
                           {grupo && <GrupoCartaoInfo itens={grupo} valorLancamento={t.valor} />}
+                          {t.mesRef && t.mesRef !== t.data.slice(0, 7) && (
+                            <span title="Mês em que este lançamento entra nos totais (gestão por caixa)" className="ml-1.5 shrink-0 text-[10px] font-medium px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-100">conta em {rotuloMes(t.mesRef)}</span>
+                          )}
                         </div>
                       </td>
                       <td className="px-2 py-2.5 hidden sm:table-cell text-slate-500">{t.categoria}</td>
+                      {mostrarConta && (
+                        <td className="px-2 py-2.5 hidden md:table-cell text-slate-500 whitespace-nowrap">
+                          {t.contaId ? (
+                            <span className="inline-flex items-center gap-1" title={t.extratoId ? `Conciliado com o extrato${t.pagoEm ? ` em ${formatDateBR(t.pagoEm)}` : ''}` : ''}>
+                              {t.extratoId && <Icon name="Check" size={11} className="text-emerald-600" />}
+                              {nomeConta(t.contaId) || 'Conta removida'}
+                            </span>
+                          ) : <span className="text-slate-300">—</span>}
+                        </td>
+                      )}
                       <td className={`px-2 py-2.5 text-right font-medium whitespace-nowrap pf-num ${corValor}`}>{formatBRL(t.valor)}</td>
                       <td className="px-2 py-2.5"><Badge status={status} /></td>
                       <td className="px-2 py-2.5">
@@ -2045,6 +2311,7 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, onAdd, o
         tipo={tipo}
         initial={editing}
         modo={modoModal}
+        contas={contas}
       />
     </div>
   );
@@ -2183,7 +2450,7 @@ function GraficoFluxo({ fluxo, hojeStr }) {
   );
 }
 
-function DashboardTab({ lancamentos, orcamentos, onSetOrcamento, config, onSetSaldoInicial }) {
+function DashboardTab({ lancamentos, orcamentos, onSetOrcamento, config, onSetSaldoInicial, contas = [], pendentesExtrato = 0, onIrConciliacao }) {
   const now = new Date();
   const [mes, setMes] = usePersistentState('dash:mes', now.getMonth() + 1);
   const [ano, setAno] = usePersistentState('dash:ano', now.getFullYear());
@@ -2195,7 +2462,7 @@ function DashboardTab({ lancamentos, orcamentos, onSetOrcamento, config, onSetSa
   const mk = monthKey(ano, mes);
   const hoje = todayStr();
 
-  const doMes = useMemo(() => lancamentos.filter((t) => t.data.slice(0, 7) === mk), [lancamentos, mk]);
+  const doMes = useMemo(() => lancamentos.filter((t) => mesDe(t) === mk), [lancamentos, mk]);
 
   const passaFiltroStatus = (t) => {
     if (statusFiltro === 'todos') return true;
@@ -2214,7 +2481,7 @@ function DashboardTab({ lancamentos, orcamentos, onSetOrcamento, config, onSetSa
     for (let i = 5; i >= 0; i -= 1) {
       const d = new Date(ano, mes - 1 - i, 1);
       const k = monthKey(d.getFullYear(), d.getMonth() + 1);
-      const doM = lancamentos.filter((t) => t.data.slice(0, 7) === k && passaFiltroStatus(t));
+      const doM = lancamentos.filter((t) => mesDe(t) === k && passaFiltroStatus(t));
       const receita = doM.filter((t) => t.tipo === 'receber').reduce((s, t) => s + t.valor, 0);
       const despesa = doM.filter((t) => t.tipo === 'pagar').reduce((s, t) => s + t.valor, 0);
       arr.push({ k, receita, despesa, saldo: receita - despesa, poupanca: receita > 0 ? (receita - despesa) / receita : 0 });
@@ -2297,7 +2564,7 @@ function DashboardTab({ lancamentos, orcamentos, onSetOrcamento, config, onSetSa
     let maior = null;
     CATEGORIAS_PAGAR.filter((c) => c !== 'Desconsiderar').forEach((c) => {
       const atual = doMes.filter((t) => t.tipo === 'pagar' && t.categoria === c && passaFiltroStatus(t)).reduce((s, t) => s + t.valor, 0);
-      const vals = meses3.map((k) => lancamentos.filter((t) => t.tipo === 'pagar' && t.categoria === c && t.data.slice(0, 7) === k && passaFiltroStatus(t)).reduce((s, t) => s + t.valor, 0));
+      const vals = meses3.map((k) => lancamentos.filter((t) => t.tipo === 'pagar' && t.categoria === c && mesDe(t) === k && passaFiltroStatus(t)).reduce((s, t) => s + t.valor, 0));
       const comValor = vals.filter((v) => v > 0);
       // Só compara quando a categoria tem histórico de verdade (pelo menos 2 dos 3 meses anteriores)
       if (comValor.length < 2) return;
@@ -2320,7 +2587,7 @@ function DashboardTab({ lancamentos, orcamentos, onSetOrcamento, config, onSetSa
   // Gráfico do ano
   const dadosAno = useMemo(() => MESES.map((nome, i) => {
     const k = monthKey(ano, i + 1);
-    const doM = lancamentos.filter((t) => t.data.slice(0, 7) === k && passaFiltroStatus(t));
+    const doM = lancamentos.filter((t) => mesDe(t) === k && passaFiltroStatus(t));
     const receita = doM.filter((t) => t.tipo === 'receber').reduce((s, t) => s + t.valor, 0);
     const despesa = doM.filter((t) => t.tipo === 'pagar').reduce((s, t) => s + t.valor, 0);
     return { mes: nome.slice(0, 3), receita, despesa, saldo: receita - despesa };
@@ -2346,18 +2613,18 @@ function DashboardTab({ lancamentos, orcamentos, onSetOrcamento, config, onSetSa
   const todasCategoriasUnicas = useMemo(() => [...new Set([...CATEGORIAS_PAGAR, ...CATEGORIAS_RECEBER])], [CATEGORIAS_PAGAR, CATEGORIAS_RECEBER]); // eslint-disable-line react-hooks/exhaustive-deps
   const CORES_ANALISE = ['#059669', '#0ea5e9', '#f59e0b', '#8b5cf6', '#f43f5e', '#14b8a6', '#64748b', '#ec4899'];
   const analise = useMemo(() => {
-    const doAno = lancamentos.filter((t) => t.data.slice(0, 4) === String(ano) && catsAnalise.includes(t.categoria) && passaFiltroStatus(t));
+    const doAno = lancamentos.filter((t) => mesDe(t).slice(0, 4) === String(ano) && catsAnalise.includes(t.categoria) && passaFiltroStatus(t));
     const porCat = catsAnalise.map((c) => {
       const lista = doAno.filter((t) => t.categoria === c);
       const total = lista.reduce((s, t) => s + t.valor, 0);
       const quitado = lista.filter((t) => t.quitado).reduce((s, t) => s + t.valor, 0);
-      const mesesComValor = new Set(lista.map((t) => t.data.slice(0, 7))).size;
+      const mesesComValor = new Set(lista.map((t) => mesDe(t))).size;
       return { categoria: c, total, quitado, pendente: total - quitado, media: mesesComValor ? total / mesesComValor : 0 };
     });
     const porMes = MESES.map((nome, i) => {
       const k = monthKey(ano, i + 1);
       const row = { mes: nome.slice(0, 3) };
-      catsAnalise.forEach((c) => { row[c] = doAno.filter((t) => t.categoria === c && t.data.slice(0, 7) === k).reduce((s, t) => s + t.valor, 0); });
+      catsAnalise.forEach((c) => { row[c] = doAno.filter((t) => t.categoria === c && mesDe(t) === k).reduce((s, t) => s + t.valor, 0); });
       return row;
     });
     return { porCat, porMes, total: porCat.reduce((s, c) => s + c.total, 0) };
@@ -2385,12 +2652,17 @@ function DashboardTab({ lancamentos, orcamentos, onSetOrcamento, config, onSetSa
     return !t.quitado;
   };
 
+  // Lançamento que conta em outro mês (ex.: salário do dia 30 que vale para o mês seguinte) aparece no 1º dia do mês de referência.
+  const diaNoFluxo = (t) => {
+    if (t.data.slice(0, 7) === mk) return t.data;
+    return t.data < `${mk}-01` ? `${mk}-01` : `${mk}-${pad2(diasNoMes)}`;
+  };
   const fluxo = useMemo(() => {
     let acumulado = saldoInicial;
     const linhas = [];
     for (let d = 1; d <= diasNoMes; d += 1) {
       const dataStr = `${ano}-${pad2(mes)}-${pad2(d)}`;
-      const doDia = doMes.filter((t) => t.data === dataStr && passaFluxo(t));
+      const doDia = doMes.filter((t) => diaNoFluxo(t) === dataStr && passaFluxo(t));
       const entradas = doDia.filter((t) => t.tipo === 'receber').reduce((s, t) => s + t.valor, 0);
       const saidas = doDia.filter((t) => t.tipo === 'pagar').reduce((s, t) => s + t.valor, 0);
       const saldoDia = entradas - saidas;
@@ -2457,6 +2729,36 @@ function DashboardTab({ lancamentos, orcamentos, onSetOrcamento, config, onSetSa
           </div>
         </div>
       </div>
+
+      {/* Saldo em conta pelos extratos importados */}
+      {contas.length > 0 && (
+        <button onClick={onIrConciliacao} className="w-full text-left">
+          <Card className="px-4 py-3 hover:ring-2 hover:ring-emerald-200 transition">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0"><Icon name="Landmark" size={16} /></div>
+                <div>
+                  <div className="text-[11px] text-slate-400 font-medium">Saldo em conta hoje (pelos extratos)</div>
+                  <div className={`text-lg font-bold pf-num leading-tight ${contas.reduce((s, c) => s + (Number(c.saldo) || 0), 0) < 0 ? 'text-rose-600' : 'text-slate-800'}`}>
+                    {formatBRL(contas.reduce((s, c) => s + (Number(c.saldo) || 0), 0))}
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500 flex-1">
+                {contas.map((c) => (
+                  <span key={c.id} className="whitespace-nowrap">
+                    {c.nome}: <span className="font-semibold text-slate-700 pf-num">{formatBRL(c.saldo)}</span>
+                    {c.saldoData && <span className="text-slate-400"> em {formatDateBR(c.saldoData)}</span>}
+                  </span>
+                ))}
+              </div>
+              {pendentesExtrato > 0 && (
+                <span className="text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-100 rounded-lg px-2 py-1">{pendentesExtrato} movimento{pendentesExtrato > 1 ? 's' : ''} a conciliar</span>
+              )}
+            </div>
+          </Card>
+        </button>
+      )}
 
       {/* Indicadores */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -5964,10 +6266,539 @@ function ConfiguracoesTab({ aparencia, onSalvar, modo, onModo, escala, onEscala,
   );
 }
 
+/* --------------------------- Conciliação bancária --------------------------- */
+
+const ROTULO_STATUS_EXTRATO = {
+  conciliado: { l: 'Conciliado', c: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  fatura: { l: 'Fatura do cartão', c: 'bg-sky-50 text-sky-700 border-sky-200' },
+  novo: { l: 'Lançado agora', c: 'bg-violet-50 text-violet-700 border-violet-200' },
+  ignorado: { l: 'Não lançado', c: 'bg-slate-100 text-slate-500 border-slate-200' },
+};
+
+function LinhaConciliacao({ item, conta, sug, ed, onEd, lancamentos, faturas, marcado, onMarcar, conflito, pronto }) {
+  const [busca, setBusca] = useState('');
+  const tipo = item.valor < 0 ? 'pagar' : 'receber';
+  const valor = Math.abs(item.valor);
+  const acao = ed.acao ?? sug.acao;
+  const lanc = acao.startsWith('lanc:') ? lancamentos.find((l) => l.id === acao.slice(5)) : null;
+  const fatura = acao.startsWith('fatura:') ? faturas[acao.slice(7)] : null;
+  const categorias = tipo === 'pagar' ? CATEGORIAS_PAGAR : CATEGORIAS_RECEBER;
+  const mkItem = item.data.slice(0, 7);
+  const mesPadrao = lanc ? mesDe(lanc) : fatura ? mesDe(fatura.itens[0]) : mkItem;
+  const mesRef = ed.mesRef ?? mesPadrao;
+  const categoria = ed.categoria ?? (lanc ? lanc.categoria : sug.novo.categoria);
+  const descricao = ed.descricao ?? sug.novo.descricao;
+  const ajustar = ed.ajustar ?? true;
+  const valorDiferente = lanc && Math.abs(lanc.valor - valor) >= 0.005;
+  const meses = [...new Set([somarMeses(mkItem, -1), mkItem, somarMeses(mkItem, 1), mesPadrao, mesRef])].sort();
+
+  const opcoesLanc = [...sug.candidatos.slice(0, 6).map((c) => c.lanc)];
+  if (lanc && !opcoesLanc.some((l) => l.id === lanc.id)) opcoesLanc.push(lanc);
+  const encontrados = acao === 'buscar' && busca.trim().length >= 2
+    ? lancamentos
+      .filter((l) => l.tipo === tipo && !l.extratoId && !l.grupoCartao && diasEntre(l.data, item.data) <= 75
+        && `${l.descricao} ${l.categoria} ${formatBRL(l.valor)}`.toLowerCase().includes(busca.trim().toLowerCase()))
+      .sort((a, b) => diasEntre(a.data, item.data) - diasEntre(b.data, item.data))
+      .slice(0, 8)
+    : [];
+
+  let selo = { l: 'Novo', c: 'bg-slate-100 text-slate-600 border-slate-200' };
+  if (lanc) selo = valorDiferente ? { l: 'Valor diferente', c: 'bg-amber-50 text-amber-700 border-amber-200' } : { l: 'Já lançado', c: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
+  if (fatura) selo = { l: 'Fatura do cartão', c: 'bg-sky-50 text-sky-700 border-sky-200' };
+  if (acao === 'ignorar') selo = { l: 'Não lançar', c: 'bg-slate-100 text-slate-500 border-slate-200' };
+  const cls = 'w-full border border-slate-200 rounded-lg px-2 py-1.5 text-xs bg-card focus:outline-none focus:ring-2 focus:ring-emerald-200';
+
+  return (
+    <div className={`px-4 py-3 border-b border-slate-100 ${conflito ? 'bg-rose-50/60' : marcado ? 'bg-emerald-50/30' : ''}`}>
+      <div className="flex items-start gap-3">
+        <input type="checkbox" checked={marcado} disabled={!pronto} onChange={onMarcar} className="accent-emerald-600 w-4 h-4 mt-1 shrink-0" title={pronto ? '' : 'Escolha a categoria e a descrição para poder confirmar'} />
+        <div className="flex-1 min-w-0">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-sm font-medium text-slate-700 break-words">{item.descricao}</div>
+              <div className="text-[11px] text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5">
+                <span className="pf-num">{formatDateBR(item.data)}</span><span>·</span><span>{conta ? conta.nome : 'Conta'}</span>
+                <span className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${selo.c}`}>{selo.l}</span>
+              </div>
+            </div>
+            <div className={`text-sm font-semibold pf-num whitespace-nowrap ${item.valor < 0 ? 'text-red-500' : 'text-emerald-600'}`}>{formatBRL(item.valor)}</div>
+          </div>
+
+          <div className="mt-2 grid grid-cols-1 md:grid-cols-12 gap-2 items-start">
+            <select value={acao} onChange={(e) => onEd({ acao: e.target.value, categoria: undefined, mesRef: undefined })} className={`${cls} md:col-span-5`}>
+              {opcoesLanc.length > 0 && (
+                <optgroup label="Já lançado no painel">
+                  {opcoesLanc.map((l) => (
+                    <option key={l.id} value={`lanc:${l.id}`}>
+                      {l.descricao} · {formatDateBR(l.data)} · {formatBRL(l.valor)}{Math.abs(l.valor - valor) >= 0.005 ? ' (valor diferente)' : ''}{l.quitado ? ' · já marcado' : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {sug.faturas.length > 0 && (
+                <optgroup label="Fatura do cartão">
+                  {sug.faturas.map((f) => (
+                    <option key={f.mk} value={`fatura:${f.mk}`}>
+                      Fatura {rotuloMes(f.mk)} · {f.itens.length} categoria{f.itens.length > 1 ? 's' : ''} · {formatBRL(f.total)}{Math.abs(f.diferenca) > 1 ? ` (diferença ${formatBRL(f.diferenca)})` : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <optgroup label="Outras opções">
+                <option value="novo">Criar lançamento novo</option>
+                <option value="buscar">Procurar outro lançamento…</option>
+                <option value="ignorar">Não lançar (ex.: transferência entre minhas contas)</option>
+              </optgroup>
+            </select>
+
+            {acao === 'novo' && (
+              <>
+                <input value={descricao} onChange={(e) => onEd({ descricao: e.target.value })} placeholder="Descrição" className={`${cls} md:col-span-3`} />
+                <select value={categoria} onChange={(e) => onEd({ categoria: e.target.value })} className={`${cls} md:col-span-2 ${categoria ? '' : 'border-amber-300 text-amber-700'}`}>
+                  <option value="">Escolha a categoria</option>
+                  {categorias.map((c) => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </>
+            )}
+
+            {lanc && (
+              <div className="md:col-span-5 flex flex-col gap-1.5">
+                <select value={categoria} onChange={(e) => onEd({ categoria: e.target.value })} className={cls} title="Categoria do lançamento">
+                  {[...new Set([...categorias, lanc.categoria])].map((c) => <option key={c} value={c}>{c}</option>)}
+                </select>
+                {valorDiferente && (
+                  <label className="flex items-center gap-1.5 text-[11px] text-amber-700">
+                    <input type="checkbox" checked={ajustar} onChange={(e) => onEd({ ajustar: e.target.checked })} className="accent-emerald-600" />
+                    Lançado {formatBRL(lanc.valor)}: ajustar para {formatBRL(valor)} do extrato
+                  </label>
+                )}
+              </div>
+            )}
+
+            {fatura && (
+              <div className="md:col-span-5 text-[11px] text-slate-500 leading-relaxed">
+                Marca como paga{fatura.itens.length > 1 ? 's' : ''}: {fatura.itens.map((l) => `${(l.grupoCartao && l.grupoCartao.categoria) || l.categoria} ${formatBRL(l.valor)}`).join(' · ')}
+                {Math.abs(valor - fatura.total) > 0.005 && (
+                  <div className="text-amber-700 font-medium">A fatura lançada soma {formatBRL(fatura.total)}; o extrato tem {formatBRL(valor)} (diferença {formatBRL(valor - fatura.total)}).</div>
+                )}
+              </div>
+            )}
+
+            {acao === 'buscar' && (
+              <div className="md:col-span-5">
+                <input value={busca} onChange={(e) => setBusca(e.target.value)} placeholder="Digite parte da descrição, categoria ou valor" className={cls} autoFocus />
+                {encontrados.length > 0 && (
+                  <div className="mt-1 border border-slate-200 rounded-lg divide-y divide-slate-100 bg-card">
+                    {encontrados.map((l) => (
+                      <button key={l.id} onClick={() => onEd({ acao: `lanc:${l.id}`, categoria: undefined, mesRef: undefined })} className="w-full text-left px-2 py-1.5 text-[11px] hover:bg-emerald-50 flex justify-between gap-2">
+                        <span className="truncate">{l.descricao} · {formatDateBR(l.data)} · {l.categoria}</span>
+                        <span className="pf-num shrink-0">{formatBRL(l.valor)}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {busca.trim().length >= 2 && encontrados.length === 0 && <div className="text-[11px] text-slate-400 mt-1">Nada em aberto parecido nos 75 dias em volta desta data.</div>}
+              </div>
+            )}
+
+            {acao !== 'ignorar' && acao !== 'buscar' && (
+              <select value={mesRef} onChange={(e) => onEd({ mesRef: e.target.value })} className={`${cls} md:col-span-2`} title="Mês em que entra nos totais (gestão por caixa)">
+                {meses.map((m) => <option key={m} value={m}>Mês: {rotuloMes(m)}</option>)}
+              </select>
+            )}
+          </div>
+
+          {sug.pareceFatura && acao === 'novo' && sug.faturas.every((f) => Math.abs(f.diferenca) > 1) && (
+            <div className="mt-2 text-[11px] text-amber-700 bg-amber-50 border border-amber-100 rounded-lg px-2 py-1.5">
+              Parece o pagamento da fatura do cartão, mas não achei a fatura lançada com esse valor. Importe a fatura na aba Cartão e replique em A Pagar, ou escolha uma fatura acima. Se lançar como novo, a despesa pode ficar em dobro.
+            </div>
+          )}
+          {conflito && <div className="mt-2 text-[11px] text-rose-600 font-medium">Este lançamento também foi escolhido em outro movimento do extrato. Escolha outro para um dos dois.</div>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ConciliacaoTab({ lancamentos, banco, onImportar, onAplicar, onDesfazer, onRenomearConta, onRemoverConta }) {
+  const contas = banco.contas || [];
+  const itens = banco.itens || [];
+  const [contaFiltro, setContaFiltro] = usePersistentState('conc:conta', 'todas');
+  const [vista, setVista] = usePersistentState('conc:vista', 'pendentes'); // pendentes | historico
+  const [tipoFiltro, setTipoFiltro] = usePersistentState('conc:tipo', 'todos');
+  const [edicoes, setEdicoes] = useState({});
+  const [desmarcados, setDesmarcados] = useState([]);
+  const [mensagens, setMensagens] = useState([]);
+  const [erro, setErro] = useState(null);
+  const [carregando, setCarregando] = useState(false);
+  const [renomeando, setRenomeando] = useState(null); // { id, nome }
+  const [removendo, setRemovendo] = useState(null);
+  const [desfazendo, setDesfazendo] = useState(null);
+  const agora = new Date();
+  const [mesHist, setMesHist] = usePersistentState('conc:mesHist', agora.getMonth() + 1);
+  const [anoHist, setAnoHist] = usePersistentState('conc:anoHist', agora.getFullYear());
+  const fileRef = useRef(null);
+
+  const contaDe = (id) => contas.find((c) => c.id === id);
+  const naConta = (i) => contaFiltro === 'todas' || i.contaId === contaFiltro;
+  const pendentesTodos = useMemo(() => itens.filter((i) => i.status === 'pendente').sort((a, b) => a.data.localeCompare(b.data)), [itens]);
+  const sugestoes = useMemo(() => sugerirConciliacoes(pendentesTodos, lancamentos, banco.aprendizado || {}), [pendentesTodos, lancamentos, banco.aprendizado]);
+  const faturas = useMemo(() => faturasEmAberto(lancamentos), [lancamentos]);
+
+  const acaoDe = (i) => (edicoes[i.id] && edicoes[i.id].acao) ?? sugestoes[i.id].acao;
+  const tipoDaAcao = (i) => {
+    const a = acaoDe(i);
+    if (a.startsWith('lanc:')) return 'encontrados';
+    if (a.startsWith('fatura:')) return 'fatura';
+    if (a === 'ignorar') return 'ignorar';
+    return 'novos';
+  };
+  const prontoDe = (i) => {
+    const a = acaoDe(i);
+    if (a === 'buscar') return false;
+    if (a !== 'novo') return true;
+    const ed = edicoes[i.id] || {};
+    const cat = ed.categoria ?? sugestoes[i.id].novo.categoria;
+    const desc = ed.descricao ?? sugestoes[i.id].novo.descricao;
+    return !!cat && !!String(desc || '').trim();
+  };
+
+  // Conflitos: o mesmo lançamento (ou a mesma fatura) escolhido para dois movimentos diferentes.
+  const conflitos = useMemo(() => {
+    const cont = {};
+    pendentesTodos.forEach((i) => { const a = acaoDe(i); if (a.startsWith('lanc:') || a.startsWith('fatura:')) cont[a] = (cont[a] || 0) + 1; });
+    return new Set(pendentesTodos.filter((i) => cont[acaoDe(i)] > 1).map((i) => i.id));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendentesTodos, edicoes, sugestoes]);
+
+  const pendentesConta = pendentesTodos.filter(naConta);
+  const contagem = { todos: pendentesConta.length, encontrados: 0, fatura: 0, novos: 0, ignorar: 0 };
+  pendentesConta.forEach((i) => { contagem[tipoDaAcao(i)] += 1; });
+  const visiveis = pendentesConta.filter((i) => tipoFiltro === 'todos' || tipoDaAcao(i) === tipoFiltro);
+  const marcadoDe = (i) => prontoDe(i) && !conflitos.has(i.id) && !desmarcados.includes(i.id);
+  const selecionados = visiveis.filter(marcadoDe);
+  const somaEntradas = selecionados.filter((i) => i.valor > 0).reduce((s, i) => s + i.valor, 0);
+  const somaSaidas = selecionados.filter((i) => i.valor < 0).reduce((s, i) => s - i.valor, 0);
+
+  const editar = (id, patch) => {
+    setEdicoes((e) => ({ ...e, [id]: { ...(e[id] || {}), ...patch } }));
+    setDesmarcados((d) => d.filter((x) => x !== id));
+  };
+  const alternarMarcado = (id) => setDesmarcados((d) => (d.includes(id) ? d.filter((x) => x !== id) : [...d, id]));
+  const todosMarcados = visiveis.length > 0 && visiveis.filter(prontoDe).every(marcadoDe);
+  const alternarTodos = () => {
+    const ids = visiveis.map((i) => i.id);
+    setDesmarcados((d) => (todosMarcados ? [...new Set([...d, ...ids])] : d.filter((x) => !ids.includes(x))));
+  };
+
+  const decisaoDe = (i, forcarIgnorar = false) => {
+    const sug = sugestoes[i.id];
+    const ed = edicoes[i.id] || {};
+    const acao = forcarIgnorar ? 'ignorar' : acaoDe(i);
+    const lanc = acao.startsWith('lanc:') ? lancamentos.find((l) => l.id === acao.slice(5)) : null;
+    const fat = acao.startsWith('fatura:') ? faturas[acao.slice(7)] : null;
+    const mesPadrao = lanc ? mesDe(lanc) : fat ? mesDe(fat.itens[0]) : i.data.slice(0, 7);
+    return {
+      item: i,
+      acao,
+      mesRef: ed.mesRef ?? mesPadrao,
+      categoria: ed.categoria ?? (lanc ? lanc.categoria : sug.novo.categoria),
+      descricao: String(ed.descricao ?? sug.novo.descricao ?? '').trim(),
+      ajustar: ed.ajustar ?? true,
+    };
+  };
+  const limparEdicoes = (ids) => {
+    setEdicoes((e) => { const n = { ...e }; ids.forEach((id) => delete n[id]); return n; });
+    setDesmarcados((d) => d.filter((x) => !ids.includes(x)));
+  };
+  const confirmar = () => {
+    if (!selecionados.length) return;
+    onAplicar(selecionados.map((i) => decisaoDe(i)));
+    limparEdicoes(selecionados.map((i) => i.id));
+  };
+  const ignorarSelecionados = () => {
+    const alvo = selecionados;
+    if (!alvo.length) return;
+    onAplicar(alvo.map((i) => decisaoDe(i, true)));
+    limparEdicoes(alvo.map((i) => i.id));
+  };
+
+  const handleArquivos = async (files) => {
+    const lista = [...(files || [])];
+    if (!lista.length) return;
+    setErro(null);
+    setCarregando(true);
+    const extratos = [];
+    const erros = [];
+    for (const f of lista) {
+      try {
+        extratos.push(...(await lerArquivoOfx(f)));
+      } catch (e) {
+        const motivo = e && e.message === 'cartao'
+          ? 'é extrato de cartão de crédito. Importe-o na aba Cartão.'
+          : 'não parece um arquivo OFX de conta corrente.';
+        erros.push(`${f.name}: ${motivo}`);
+      }
+    }
+    if (extratos.length) {
+      const resumo = onImportar(extratos);
+      setMensagens(resumo);
+      setVista('pendentes');
+      setTipoFiltro('todos');
+    }
+    if (erros.length) setErro(erros.join(' '));
+    setCarregando(false);
+    if (fileRef.current) fileRef.current.value = '';
+  };
+
+  const saldoTotal = contas.reduce((s, c) => s + (Number(c.saldo) || 0), 0);
+  const mkHist = monthKey(anoHist, mesHist);
+  const historico = itens
+    .filter((i) => i.status !== 'pendente' && naConta(i) && i.data.slice(0, 7) === mkHist)
+    .sort((a, b) => b.data.localeCompare(a.data));
+  const descreverLancs = (i) => (i.lancIds || [])
+    .map((id) => lancamentos.find((l) => l.id === id))
+    .filter(Boolean);
+
+  return (
+    <div className="pb-28 space-y-4">
+      <SectionTitle
+        icon="ArrowLeftRight"
+        title="Conciliação bancária"
+        subtitle="Importe o extrato da conta corrente (OFX). O painel procura o que já está lançado pelo valor e sugere a categoria do que falta."
+        right={(
+          <button
+            onClick={() => fileRef.current && fileRef.current.click()}
+            disabled={carregando}
+            className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-onac text-xs font-semibold px-3 py-2 rounded-xl transition shrink-0"
+          >
+            {carregando ? <Icon name="Loader2" size={14} /> : <Icon name="UploadCloud" size={14} />} Importar extrato
+          </button>
+        )}
+      />
+      <input ref={fileRef} type="file" accept=".ofx,.OFX" multiple className="hidden" onChange={(e) => handleArquivos(e.target.files)} />
+
+      {erro && (
+        <div className="flex items-start gap-2 bg-red-50 border border-red-100 text-red-600 text-xs rounded-xl px-3 py-2.5">
+          <Icon name="AlertTriangle" size={14} className="mt-0.5 shrink-0" /><span className="flex-1">{erro}</span>
+          <button onClick={() => setErro(null)}><Icon name="X" size={13} /></button>
+        </div>
+      )}
+      {mensagens.length > 0 && (
+        <div className="bg-emerald-50 border border-emerald-100 text-emerald-800 text-xs rounded-xl px-3 py-2.5 space-y-1">
+          {mensagens.map((m, k) => (
+            <div key={k} className="flex items-start gap-2">
+              <Icon name="Check" size={13} className="mt-0.5 shrink-0" />
+              <span>
+                <b>{m.nome}</b>{m.inicio ? ` (${formatDateBR(m.inicio)} a ${formatDateBR(m.fim)})` : ''}: {m.novos} movimento{m.novos !== 1 ? 's' : ''} novo{m.novos !== 1 ? 's' : ''}
+                {m.repetidos > 0 ? `, ${m.repetidos} já importado${m.repetidos !== 1 ? 's' : ''} antes (ignorado${m.repetidos !== 1 ? 's' : ''})` : ''}.
+                {m.saldo != null && (m.saldoAtualizado
+                  ? ` Saldo atualizado: ${formatBRL(m.saldo)} em ${formatDateBR(m.saldoData)}.`
+                  : ` Saldo mantido: já havia um extrato mais recente desta conta.`)}
+                {m.saldo == null && ' O arquivo não trouxe o saldo final.'}
+              </span>
+            </div>
+          ))}
+          <button onClick={() => setMensagens([])} className="text-[11px] text-emerald-700 underline">fechar</button>
+        </div>
+      )}
+
+      {contas.length === 0 ? (
+        <Card className="p-6 text-center">
+          <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto mb-3"><Icon name="Landmark" size={22} /></div>
+          <h3 className="text-sm font-semibold text-slate-700">Nenhum extrato importado ainda</h3>
+          <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto leading-relaxed">
+            No app ou site do banco, abra o extrato da conta corrente, escolha o período e exporte no formato <b>OFX</b> (às vezes aparece como “Money” ou “Quicken”). Depois toque em <b>Importar extrato</b>. Pode importar mais de um arquivo e de bancos diferentes; o que já foi importado não entra de novo.
+          </p>
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <Card className="p-4 pf-hero text-white">
+            <div className="text-[11px] text-white/70 font-medium">Saldo atual em conta</div>
+            <div className="text-xl font-bold pf-num mt-1">{formatBRL(saldoTotal)}</div>
+            <div className="text-[11px] text-white/60 mt-1">soma do saldo final dos extratos importados</div>
+          </Card>
+          {contas.map((c) => {
+            const pend = pendentesTodos.filter((i) => i.contaId === c.id).length;
+            return (
+              <Card key={c.id} className={`p-4 ${contaFiltro === c.id ? 'ring-2 ring-emerald-300' : ''}`}>
+                <div className="flex items-start justify-between gap-2">
+                  <button onClick={() => setContaFiltro(contaFiltro === c.id ? 'todas' : c.id)} className="text-left min-w-0" title="Mostrar só esta conta">
+                    <div className="text-[11px] text-slate-400 font-medium truncate">{c.banco}{c.numero ? ` · conta ${c.numero}` : ''}</div>
+                    <div className="text-sm font-semibold text-slate-700 truncate">{c.nome}</div>
+                  </button>
+                  <div className="flex shrink-0">
+                    <button onClick={() => setRenomeando({ id: c.id, nome: c.nome })} title="Renomear" className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-emerald-50"><Icon name="Pencil" size={12} /></button>
+                    <button onClick={() => setRemovendo(c)} title="Remover conta" className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-50"><Icon name="Trash2" size={12} /></button>
+                  </div>
+                </div>
+                <div className={`text-lg font-bold pf-num mt-1 ${Number(c.saldo) < 0 ? 'text-rose-600' : 'text-slate-800'}`}>{formatBRL(c.saldo)}</div>
+                <div className="text-[11px] text-slate-400">{c.saldoData ? `saldo do extrato em ${formatDateBR(c.saldoData)}` : 'sem saldo no extrato'}</div>
+                {pend > 0 && <div className="text-[11px] font-semibold text-amber-700 mt-1">{pend} a conciliar</div>}
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {contas.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex bg-card border border-slate-200 shadow-sm rounded-xl p-1 text-xs font-medium">
+            {[{ v: 'pendentes', l: `A conciliar (${pendentesConta.length})` }, { v: 'historico', l: 'Já conciliados' }].map((op) => (
+              <button key={op.v} onClick={() => setVista(op.v)} className={`px-3 py-1.5 rounded-lg transition ${vista === op.v ? 'bg-emerald-600 text-onac shadow-sm' : 'text-slate-500'}`}>{op.l}</button>
+            ))}
+          </div>
+          {contas.length > 1 && (
+            <select value={contaFiltro} onChange={(e) => setContaFiltro(e.target.value)} className="text-xs bg-card border border-slate-200 rounded-xl px-3 py-2">
+              <option value="todas">Todas as contas</option>
+              {contas.map((c) => <option key={c.id} value={c.id}>{c.nome}</option>)}
+            </select>
+          )}
+          {vista === 'historico' && <MonthYearPicker mes={mesHist} ano={anoHist} onChange={(m, y) => { setMesHist(m); setAnoHist(y); }} />}
+        </div>
+      )}
+
+      {contas.length > 0 && vista === 'pendentes' && (
+        <Card className="overflow-hidden">
+          {pendentesConta.length === 0 ? (
+            <EmptyState text="Tudo conciliado. Quando importar um extrato novo, os movimentos aparecem aqui." />
+          ) : (
+            <>
+              <div className="px-4 pt-3 pb-2 flex flex-wrap items-center gap-2 border-b border-slate-100">
+                <input type="checkbox" checked={todosMarcados} onChange={alternarTodos} className="accent-emerald-600 w-4 h-4" title="Marcar/desmarcar todos" />
+                {[
+                  { v: 'todos', l: 'Todos' }, { v: 'encontrados', l: 'Já lançados' }, { v: 'fatura', l: 'Fatura' },
+                  { v: 'novos', l: 'Novos' }, { v: 'ignorar', l: 'Não lançar' },
+                ].filter((op) => op.v === 'todos' || contagem[op.v] > 0).map((op) => (
+                  <button key={op.v} onClick={() => setTipoFiltro(op.v)} className={`text-[11px] font-medium px-2.5 py-1 rounded-lg border transition ${tipoFiltro === op.v ? 'bg-emerald-600 border-emerald-600 text-onac' : 'bg-card border-slate-200 text-slate-500 hover:border-emerald-300'}`}>
+                    {op.l} ({contagem[op.v]})
+                  </button>
+                ))}
+                <span className="text-[11px] text-slate-400 ml-auto hidden sm:inline">Confira a sugestão de cada linha; o mês já vem preenchido e pode ser trocado.</span>
+              </div>
+              {visiveis.map((i) => (
+                <LinhaConciliacao
+                  key={i.id}
+                  item={i}
+                  conta={contaDe(i.contaId)}
+                  sug={sugestoes[i.id]}
+                  ed={edicoes[i.id] || {}}
+                  onEd={(patch) => editar(i.id, patch)}
+                  lancamentos={lancamentos}
+                  faturas={faturas}
+                  marcado={marcadoDe(i)}
+                  onMarcar={() => alternarMarcado(i.id)}
+                  conflito={conflitos.has(i.id)}
+                  pronto={prontoDe(i)}
+                />
+              ))}
+            </>
+          )}
+        </Card>
+      )}
+
+      {contas.length > 0 && vista === 'historico' && (
+        <Card className="overflow-hidden">
+          {historico.length === 0 ? (
+            <EmptyState text="Nenhum movimento conciliado neste mês." />
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {historico.map((i) => {
+                const st = ROTULO_STATUS_EXTRATO[i.status] || ROTULO_STATUS_EXTRATO.conciliado;
+                const ligados = descreverLancs(i);
+                return (
+                  <div key={i.id} className="px-4 py-2.5 flex items-start gap-3">
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="text-sm text-slate-700 min-w-0 break-words">{i.descricao}</div>
+                        <div className={`text-sm font-semibold pf-num whitespace-nowrap ${i.valor < 0 ? 'text-red-500' : 'text-emerald-600'}`}>{formatBRL(i.valor)}</div>
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                        <span className="pf-num">{formatDateBR(i.data)}</span><span>·</span><span>{(contaDe(i.contaId) || {}).nome}</span>
+                        <span className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${st.c}`}>{st.l}</span>
+                        {ligados.length > 0 && (
+                          <span className="text-slate-500">
+                            → {ligados.length === 1 ? `${ligados[0].descricao} · ${ligados[0].categoria}` : `${ligados.length} lançamentos`}
+                            {ligados[0] && mesDe(ligados[0]) !== i.data.slice(0, 7) ? ` · conta em ${rotuloMes(mesDe(ligados[0]))}` : ''}
+                          </span>
+                        )}
+                        {i.status !== 'ignorado' && ligados.length === 0 && <span className="text-amber-600">lançamento excluído do painel</span>}
+                      </div>
+                    </div>
+                    <button onClick={() => setDesfazendo(i)} title="Desfazer e voltar para A conciliar" className="flex items-center gap-1 text-[11px] text-slate-400 hover:text-emerald-700 hover:bg-emerald-50 px-2 py-1 rounded-lg shrink-0">
+                      <Icon name="Undo" size={12} /> Desfazer
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+      )}
+
+      {vista === 'pendentes' && selecionados.length > 0 && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-20 w-[calc(100%-2rem)] max-w-xl pf-fade">
+          <div className="flex items-center justify-between gap-3 bg-[#0b1220] text-white rounded-2xl px-4 py-3 shadow-2xl shadow-black/30 ring-1 ring-white/10">
+            <div className="min-w-0">
+              <div className="text-[11px] text-white/60">{selecionados.length} movimento{selecionados.length !== 1 ? 's' : ''} marcado{selecionados.length !== 1 ? 's' : ''}</div>
+              <div className="text-[11px] pf-num"><span className="text-emerald-300">+{formatBRL(somaEntradas)}</span> · <span className="text-rose-300">−{formatBRL(somaSaidas)}</span></div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button onClick={ignorarSelecionados} title="Marcar os selecionados como 'não lançar'" className="text-xs font-semibold bg-white/10 hover:bg-white/20 px-3 py-2 rounded-xl">Não lançar</button>
+              <button onClick={confirmar} className="flex items-center gap-1.5 text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-white px-3 py-2 rounded-xl">
+                <Icon name="Check" size={13} /> Confirmar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {renomeando && (
+        <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#0b1220]/50 backdrop-blur-sm p-4">
+          <div className="bg-card rounded-2xl w-full max-w-sm p-5 pf-fade">
+            <h3 className="text-base font-semibold text-slate-800 mb-3">Nome da conta</h3>
+            <input value={renomeando.nome} onChange={(e) => setRenomeando({ ...renomeando, nome: e.target.value })} autoFocus className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-200" />
+            <div className="flex gap-2 mt-4">
+              <button onClick={() => setRenomeando(null)} className="flex-1 border border-slate-200 rounded-xl py-2.5 text-sm text-slate-600">Cancelar</button>
+              <button
+                onClick={() => { if (renomeando.nome.trim()) onRenomearConta(renomeando.id, renomeando.nome.trim()); setRenomeando(null); }}
+                className="flex-1 bg-emerald-600 text-onac rounded-xl py-2.5 text-sm font-medium"
+              >
+                Salvar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      <ConfirmModal
+        open={!!removendo}
+        titulo="Remover esta conta?"
+        texto={removendo ? `Remove “${removendo.nome}” e o histórico de extratos dela (${itens.filter((i) => i.contaId === removendo.id).length} movimentos). Os lançamentos que já estão em A Pagar e A Receber continuam como estão.` : ''}
+        confirmar="Remover"
+        onClose={() => setRemovendo(null)}
+        onConfirm={() => { onRemoverConta(removendo.id); if (contaFiltro === removendo.id) setContaFiltro('todas'); setRemovendo(null); }}
+      />
+      <ConfirmModal
+        open={!!desfazendo}
+        titulo="Desfazer esta conciliação?"
+        texto={desfazendo ? (desfazendo.status === 'novo'
+          ? `O lançamento criado a partir do extrato (${formatBRL(desfazendo.valor)}) será excluído e o movimento volta para “A conciliar”.`
+          : desfazendo.status === 'ignorado'
+            ? 'O movimento volta para “A conciliar”.'
+            : 'O lançamento volta a ficar como estava antes (pago ou não, valor, categoria e mês) e o movimento volta para “A conciliar”.') : ''}
+        confirmar="Desfazer"
+        onClose={() => setDesfazendo(null)}
+        onConfirm={() => { onDesfazer(desfazendo); setDesfazendo(null); setVista('pendentes'); }}
+      />
+    </div>
+  );
+}
+
 const TABS = [
   { id: 'dashboard', label: 'Dashboard', icon: 'LayoutDashboard' },
   { id: 'receber', label: 'A Receber', icon: 'ArrowDownCircle' },
   { id: 'pagar', label: 'A Pagar', icon: 'ArrowUpCircle' },
+  { id: 'conciliacao', label: 'Conciliação', icon: 'ArrowLeftRight' },
   { id: 'cartao', label: 'Cartão', icon: 'CreditCard' },
   { id: 'investimentos', label: 'Investimentos', icon: 'TrendingUp' },
   { id: 'financiamento', label: 'Financiamento', icon: 'Landmark' },
@@ -5989,6 +6820,7 @@ function App() {
   const [investEmprestimos, setInvestEmprestimos] = useState([]);
   const [cartaoHistorico, setCartaoHistorico] = useState({});
   const [financiamento, setFinanciamento] = useState({ lancamentos: FIN_SEED_LANCAMENTOS, config: {} });
+  const [contaCorrente, setContaCorrente] = useState({ contas: [], itens: [], aprendizado: {} });
   const [errorMsg, setErrorMsg] = useState(null);
   const [savingState, setSavingState] = useState('idle'); // idle | saving | saved | error
   const [ultimaSincronia, setUltimaSincronia] = useState(null);
@@ -6024,6 +6856,7 @@ function App() {
       if (dados.investEmprestimos) setInvestEmprestimos(dados.investEmprestimos);
       if (dados.cartaoHistorico) setCartaoHistorico(dados.cartaoHistorico);
       if (dados.financiamento) setFinanciamento(dados.financiamento);
+      if (dados.contaCorrente) setContaCorrente(dados.contaCorrente);
       setUltimaSincronia(new Date());
       if (silencioso) setErrorMsg(null);
     } catch (e) {
@@ -6107,7 +6940,10 @@ function App() {
   const addLancamentos = (novos) => persist('lancamentos', [...lancamentos, ...novos], setLancamentos);
   const editLancamento = (editado) => persist('lancamentos', lancamentos.map((t) => (t.id === editado.id ? editado : t)), setLancamentos);
   const toggleQuitado = (t) => persist('lancamentos', lancamentos.map((x) => (x.id === t.id ? { ...x, quitado: !x.quitado } : x)), setLancamentos);
-  const duplicar = (t) => persist('lancamentos', [...lancamentos, { ...t, id: uid(), data: todayStr(), quitado: false }], setLancamentos);
+  const duplicar = (t) => {
+    const { extratoId, pagoEm, mesRef, ...semExtrato } = t;
+    persist('lancamentos', [...lancamentos, { ...semExtrato, id: uid(), data: todayStr(), quitado: false }], setLancamentos);
+  };
   // A confirmação é feita na própria tela de contas (janela do app)
   const excluir = (t) => persist('lancamentos', lancamentos.filter((x) => x.id !== t.id), setLancamentos);
   const excluirVarios = (ids) => {
@@ -6338,6 +7174,143 @@ function App() {
 
   const salvarFinanciamento = (novo) => persist('financiamento', novo, setFinanciamento);
 
+  // ---------------- Conta corrente: extrato OFX e conciliação ----------------
+  const salvarContaCorrente = (novo) => persist('contaCorrente', novo, setContaCorrente);
+
+  const importarExtratoBancario = (extratos) => {
+    const contas = [...(contaCorrente.contas || [])];
+    const itens = [...(contaCorrente.itens || [])];
+    const resumo = [];
+    extratos.forEach((ex) => {
+      let pos = contas.findIndex((c) => c.chave === ex.chave);
+      if (pos < 0) {
+        const mesmos = contas.filter((c) => c.banco === ex.banco).length;
+        contas.push({
+          id: uid(), chave: ex.chave, banco: ex.banco, agencia: ex.agencia, numero: ex.conta,
+          nome: mesmos ? `${ex.banco} ${mesmos + 1}` : ex.banco, saldo: 0, saldoData: '',
+        });
+        pos = contas.length - 1;
+      }
+      let conta = contas[pos];
+      const assinatura = (x) => `${x.data}|${x.valor}|${normalizarDescricao(x.descricao)}`;
+      const existentes = itens.filter((i) => i.contaId === conta.id);
+      const fitids = new Set(existentes.map((i) => i.fitid).filter(Boolean));
+      const restantes = {};
+      existentes.forEach((i) => { const k = assinatura(i); restantes[k] = (restantes[k] || 0) + 1; });
+      // 1º: o que já foi importado (mesmo código do banco); 2º: o resto, comparando data + valor + descrição.
+      const jaVistos = ex.transacoes.filter((tr) => tr.fitid && fitids.has(tr.fitid));
+      jaVistos.forEach((tr) => { const k = assinatura(tr); if (restantes[k]) restantes[k] -= 1; });
+      let novos = 0;
+      let repetidos = jaVistos.length;
+      ex.transacoes.filter((tr) => !(tr.fitid && fitids.has(tr.fitid))).forEach((tr) => {
+        const k = assinatura(tr);
+        if (restantes[k] > 0) { restantes[k] -= 1; repetidos += 1; return; }
+        itens.push({ id: uid(), contaId: conta.id, fitid: tr.fitid || '', data: tr.data, valor: tr.valor, descricao: tr.descricao, status: 'pendente', importadoEm: new Date().toISOString() });
+        novos += 1;
+      });
+      let saldoAtualizado = false;
+      if (ex.saldo != null && (!conta.saldoData || ex.saldoData >= conta.saldoData)) {
+        conta = { ...conta, saldo: ex.saldo, saldoData: ex.saldoData };
+        saldoAtualizado = true;
+      }
+      conta = { ...conta, extratoAte: [conta.extratoAte || '', ex.fim].sort().pop(), atualizadoEm: new Date().toISOString() };
+      contas[pos] = conta;
+      resumo.push({ nome: conta.nome, novos, repetidos, saldo: ex.saldo, saldoData: ex.saldoData, saldoAtualizado, inicio: ex.inicio, fim: ex.fim });
+    });
+    salvarContaCorrente({ ...contaCorrente, contas, itens });
+    return resumo;
+  };
+
+  const aplicarConciliacao = (decisoes) => {
+    const lista = [...lancamentos];
+    const itens = [...(contaCorrente.itens || [])];
+    const aprendizado = { ...(contaCorrente.aprendizado || {}) };
+    const faturas = faturasEmAberto(lancamentos);
+    const posDe = (id) => lista.findIndex((l) => l.id === id);
+    const aprender = (it, l) => {
+      const k = normalizarDescricao(it.descricao);
+      if (k && l) aprendizado[k] = { categoria: l.categoria, descricao: l.descricao };
+    };
+    let mudouLancamentos = false;
+    decisoes.forEach((d) => {
+      const it = d.item;
+      const valor = Math.abs(it.valor);
+      const antes = [];
+      const marcar = (l, extra = {}) => {
+        antes.push({ id: l.id, quitado: !!l.quitado, valor: l.valor, categoria: l.categoria, mesRef: l.mesRef || null, contaId: l.contaId || null, pagoEm: l.pagoEm || null });
+        return comMesRef({ ...l, ...extra, quitado: true, contaId: it.contaId, extratoId: it.id, pagoEm: it.data }, d.mesRef);
+      };
+      let status = 'ignorado';
+      let lancIds = [];
+      let criadoIds = [];
+      if (d.acao.startsWith('lanc:')) {
+        const p = posDe(d.acao.slice(5));
+        if (p < 0 || lista[p].extratoId) return;
+        const extra = {};
+        if (d.categoria) extra.categoria = d.categoria;
+        if (d.ajustar && Math.abs(lista[p].valor - valor) >= 0.005) extra.valor = valor;
+        lista[p] = marcar(lista[p], extra);
+        lancIds = [lista[p].id];
+        status = 'conciliado';
+        aprender(it, lista[p]);
+      } else if (d.acao.startsWith('fatura:')) {
+        const fat = faturas[d.acao.slice(7)];
+        if (!fat) return;
+        fat.itens.forEach((l) => {
+          const p = posDe(l.id);
+          if (p < 0 || lista[p].extratoId) return;
+          lista[p] = marcar(lista[p]);
+          lancIds.push(l.id);
+        });
+        if (!lancIds.length) return;
+        status = 'fatura';
+      } else if (d.acao === 'novo') {
+        if (!d.categoria || !d.descricao) return;
+        const novo = comMesRef({
+          id: uid(), tipo: it.valor < 0 ? 'pagar' : 'receber', valor, data: it.data, descricao: d.descricao,
+          categoria: d.categoria, quitado: true, contaId: it.contaId, extratoId: it.id, pagoEm: it.data,
+        }, d.mesRef);
+        lista.push(novo);
+        lancIds = [novo.id];
+        criadoIds = [novo.id];
+        status = 'novo';
+        aprender(it, novo);
+      }
+      if (status !== 'ignorado') mudouLancamentos = true;
+      const pi = itens.findIndex((x) => x.id === it.id);
+      if (pi >= 0) itens[pi] = { ...itens[pi], status, lancIds, criadoIds, antes, decididoEm: new Date().toISOString() };
+    });
+    if (mudouLancamentos) persist('lancamentos', lista, setLancamentos);
+    salvarContaCorrente({ ...contaCorrente, itens, aprendizado });
+  };
+
+  const desfazerConciliacao = (item) => {
+    const criados = item.criadoIds || [];
+    const lista = lancamentos.filter((l) => !criados.includes(l.id)).map((l) => {
+      const a = (item.antes || []).find((x) => x.id === l.id);
+      if (!a || l.extratoId !== item.id) return l;
+      const { extratoId, mesRef, contaId, pagoEm, ...resto } = l;
+      const n = { ...resto, quitado: a.quitado, valor: a.valor, categoria: a.categoria };
+      if (a.mesRef) n.mesRef = a.mesRef;
+      if (a.contaId) n.contaId = a.contaId;
+      if (a.pagoEm) n.pagoEm = a.pagoEm;
+      return n;
+    });
+    if (criados.length || (item.antes || []).length) persist('lancamentos', lista, setLancamentos);
+    const itens = (contaCorrente.itens || []).map((x) => (x.id === item.id
+      ? { ...x, status: 'pendente', lancIds: [], criadoIds: [], antes: [], decididoEm: null } : x));
+    salvarContaCorrente({ ...contaCorrente, itens });
+  };
+
+  const renomearContaBancaria = (id, nome) => salvarContaCorrente({
+    ...contaCorrente, contas: (contaCorrente.contas || []).map((c) => (c.id === id ? { ...c, nome } : c)),
+  });
+  const removerContaBancaria = (id) => salvarContaCorrente({
+    ...contaCorrente,
+    contas: (contaCorrente.contas || []).filter((c) => c.id !== id),
+    itens: (contaCorrente.itens || []).filter((i) => i.contaId !== id),
+  });
+  const pendentesExtrato = (contaCorrente.itens || []).filter((i) => i.status === 'pendente').length;
   return (
     <div className="pf-root min-h-screen">
       <GlobalStyle />
@@ -6433,6 +7406,9 @@ function App() {
                 onSetOrcamento={setOrcamento}
                 config={config}
                 onSetSaldoInicial={setSaldoInicial}
+                contas={contaCorrente.contas || []}
+                pendentesExtrato={pendentesExtrato}
+                onIrConciliacao={() => setTab('conciliacao')}
               />
             )}
             {tab === 'receber' && (
@@ -6440,6 +7416,7 @@ function App() {
                 tipo="receber"
                 categorias={CATEGORIAS_RECEBER}
                 lancamentos={lancamentos}
+                contas={contaCorrente.contas || []}
                 onAdd={addLancamentos}
                 onEdit={editLancamento}
                 onEditMany={editarVarios}
@@ -6456,6 +7433,7 @@ function App() {
                 categorias={CATEGORIAS_PAGAR}
                 lancamentos={lancamentos}
                 cartaoTransacoes={cartaoTransacoes}
+                contas={contaCorrente.contas || []}
                 onAdd={addLancamentos}
                 onEdit={editLancamento}
                 onEditMany={editarVarios}
@@ -6464,6 +7442,17 @@ function App() {
                 onDuplicate={duplicar}
                 onDelete={excluir}
                 gerenciarCategorias={gerenciarCategorias}
+              />
+            )}
+            {tab === 'conciliacao' && (
+              <ConciliacaoTab
+                lancamentos={lancamentos}
+                banco={contaCorrente}
+                onImportar={importarExtratoBancario}
+                onAplicar={aplicarConciliacao}
+                onDesfazer={desfazerConciliacao}
+                onRenomearConta={renomearContaBancaria}
+                onRemoverConta={removerContaBancaria}
               />
             )}
             {tab === 'cartao' && (
