@@ -258,6 +258,7 @@ const ICONS = {
   Activity: [['polyline', { points: '22 12 18 12 15 21 9 3 6 12 2 12' }]],
 };
 ICONS.Repeat = ICONS.RefreshCw;
+ICONS.Link = [['path', { d: 'M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71' }], ['path', { d: 'M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71' }]];
 ICONS.Sun = [['circle', { cx: 12, cy: 12, r: 4 }], ['path', { d: 'M12 2v2' }], ['path', { d: 'M12 20v2' }], ['path', { d: 'm4.93 4.93 1.41 1.41' }], ['path', { d: 'm17.66 17.66 1.41 1.41' }], ['path', { d: 'M2 12h2' }], ['path', { d: 'M20 12h2' }], ['path', { d: 'm6.34 17.66-1.41 1.41' }], ['path', { d: 'm19.07 4.93-1.41 1.41' }]];
 ICONS.Moon = [['path', { d: 'M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z' }]];
 ICONS.Monitor = [['rect', { x: 2, y: 3, width: 20, height: 14, rx: 2 }], ['line', { x1: 8, y1: 21, x2: 16, y2: 21 }], ['line', { x1: 12, y1: 17, x2: 12, y2: 21 }]];
@@ -713,6 +714,53 @@ function usePersistentState(chave, inicial) {
   return [valor, setValor];
 }
 
+// Igual ao anterior, mas guarda no aparelho: o filtro continua ativo ao fechar e abrir o site de novo.
+function useFiltroLembrado(chave, inicial) {
+  const k = `pf:lembrar:${chave}`;
+  const [valor, setValor] = useState(() => {
+    try {
+      const salvo = localStorage.getItem(k);
+      if (salvo != null) return JSON.parse(salvo);
+    } catch (e) { /* sem armazenamento disponível */ }
+    return typeof inicial === 'function' ? inicial() : inicial;
+  });
+  useEffect(() => {
+    try { localStorage.setItem(k, JSON.stringify(valor)); } catch (e) { /* sem armazenamento disponível */ }
+  }, [k, valor]);
+  return [valor, setValor];
+}
+
+// Conta "Cartão de Crédito": recebe todas as despesas lançadas como "Cartão - ...".
+const CONTA_CARTAO_CHAVE = 'cartao-credito';
+const ehLancCartao = (l) => !!l && l.tipo === 'pagar' && (!!l.grupoCartao || /^Cartão - /i.test(l.descricao || ''));
+const contaCartaoDe = (contas) => (contas || []).find((c) => c.tipo === 'cartao') || null;
+const contasBancarias = (contas) => (contas || []).filter((c) => c.tipo !== 'cartao');
+// Põe a conta do cartão nas despesas "Cartão - ..." que ainda não têm conta.
+function comContaCartao(l, contaCartao) {
+  if (!contaCartao || !ehLancCartao(l) || l.contaId === contaCartao.id) return l;
+  if (l.contaId) return l;
+  return { ...l, contaId: contaCartao.id };
+}
+
+// Lançamentos "irmãos": mesma repetição ou cópias com a mesma descrição e categoria.
+function lancamentosRelacionados(t, lancamentos) {
+  if (!t) return [];
+  const desc = String(t.descricao || '').trim().toLowerCase();
+  return lancamentos
+    .filter((l) => l.id !== t.id && l.tipo === t.tipo && (
+      (t.recorrenciaId && l.recorrenciaId === t.recorrenciaId)
+      || (!l.grupoCartao && !t.grupoCartao && String(l.descricao || '').trim().toLowerCase() === desc && l.categoria === t.categoria)
+    ))
+    .sort((a, b) => a.data.localeCompare(b.data));
+}
+
+// Mesma data, trocando só o dia do mês (sem passar do último dia).
+function comDiaDoMes(dataStr, dia) {
+  const [a, m] = dataStr.split('-').map(Number);
+  const ultimo = new Date(a, m, 0).getDate();
+  return `${a}-${pad2(m)}-${pad2(Math.min(Number(dia), ultimo))}`;
+}
+
 // Normaliza a descrição de uma compra para reconhecer o mesmo estabelecimento em faturas diferentes.
 function normalizarDescricao(desc) {
   return String(desc || '')
@@ -1141,8 +1189,9 @@ function MonthYearPicker({ mes, ano, onChange }) {
 
 /* --------------------------- Filtro multi-categoria ----------------------- */
 
-function CategoryMultiSelect({ categorias, selected, onChange }) {
+function CategoryMultiSelect({ categorias, selected, onChange, rotulos, icone = 'Filter' }) {
   const [open, setOpen] = useState(false);
+  const txt = rotulos || { todas: 'Todas as categorias', um: 'categoria', varios: 'categorias' };
   const ref = useRef(null);
 
   useEffect(() => {
@@ -1159,16 +1208,17 @@ function CategoryMultiSelect({ categorias, selected, onChange }) {
   };
 
   const label = selected.length === 0 || selected.length === categorias.length
-    ? 'Todas as categorias'
-    : `${selected.length} categoria${selected.length > 1 ? 's' : ''}`;
+    ? txt.todas
+    : selected.length === 1 && txt.mostrarNome ? selected[0] : `${selected.length} ${selected.length > 1 ? txt.varios : txt.um}`;
+  const ativo = selected.length > 0 && selected.length !== categorias.length;
 
   return (
     <div className="relative" ref={ref}>
       <button
         onClick={() => setOpen((o) => !o)}
-        className="flex items-center gap-2 text-sm bg-card border border-emerald-200 rounded-xl px-3 py-2 text-slate-600 hover:border-emerald-300 transition"
+        className={`flex items-center gap-2 text-sm bg-card border rounded-xl px-3 py-2 hover:border-emerald-300 transition ${ativo && txt.mostrarNome ? 'border-emerald-500 text-emerald-700 font-medium' : 'border-emerald-200 text-slate-600'}`}
       >
-        <Icon name="Filter" size={14} className="text-emerald-500" />
+        <Icon name={icone} size={14} className="text-emerald-500" />
         {label}
         <Icon name="ChevronDown" size={14} className="text-slate-400" />
       </button>
@@ -1178,7 +1228,7 @@ function CategoryMultiSelect({ categorias, selected, onChange }) {
             onClick={() => onChange([])}
             className="w-full text-left text-xs font-medium text-emerald-600 px-2 py-1.5 hover:bg-emerald-50 rounded-lg mb-1"
           >
-            Limpar seleção (todas)
+            {txt.limpar || 'Limpar seleção (todas)'}
           </button>
           {categorias.map((cat) => (
             <label key={cat} className="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-emerald-50 cursor-pointer text-sm text-slate-700">
@@ -1228,12 +1278,14 @@ function gerarDatasRepeticao(inicio, frequencia, fim) {
   return datas;
 }
 
-function TransactionModal({ open, onClose, onSave, categorias, tipo, initial, modo, contas = [] }) {
+function TransactionModal({ open, onClose, onSave, categorias, tipo, initial, modo, contas = [], relacionados = [] }) {
   const blank = {
     descricao: '', categoria: categorias[0], valor: '', data: todayStr(), quitado: false,
   };
   const editando = modo === 'editar';
   const [form, setForm] = useState(blank);
+  const [aplicarIds, setAplicarIds] = useState([]); // outros lançamentos que recebem a mesma alteração
+  const [verRelacionados, setVerRelacionados] = useState(false);
   const [recorrente, setRecorrente] = useState(false);
   const [frequencia, setFrequencia] = useState('mensal');
   const [dataFim, setDataFim] = useState('');
@@ -1258,6 +1310,8 @@ function TransactionModal({ open, onClose, onSave, categorias, tipo, initial, mo
       setRecorrente(false);
       setFrequencia('mensal');
       setDataFim('');
+      setAplicarIds([]);
+      setVerRelacionados(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initial, modo]);
@@ -1278,8 +1332,15 @@ function TransactionModal({ open, onClose, onSave, categorias, tipo, initial, mo
     const { recorrenciaId, id, extratoId, pagoEm, ...resto } = form;
     const base = editando ? { ...form, valor: Number(form.valor), tipo } : { ...resto, valor: Number(form.valor), tipo };
     if (!base.contaId) delete base.contaId;
-    onSave({ ...base, _desloc: deslocMes }, editando ? [form.data] : datas);
+    const outros = editando ? relacionados.filter((l) => aplicarIds.includes(l.id)) : [];
+    onSave({ ...base, _desloc: deslocMes }, editando ? [form.data] : datas, outros);
   };
+
+  // Atalhos de seleção dos lançamentos relacionados
+  const proximos = editando && initial ? relacionados.filter((l) => l.data > initial.data) : [];
+  const abertos = relacionados.filter((l) => !l.quitado);
+  const marcarIds = (lista) => setAplicarIds(lista.map((l) => l.id));
+  const alternarId = (id) => setAplicarIds((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
 
   const titulo = editando ? 'Editar lançamento' : modo === 'duplicar' ? 'Duplicar lançamento' : 'Novo lançamento';
   const inputCls = 'w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-200 focus:border-emerald-300';
@@ -1390,6 +1451,46 @@ function TransactionModal({ open, onClose, onSave, categorias, tipo, initial, mo
             {recorrente && <span className="text-[11px] text-slate-400">(vale para todos)</span>}
           </label>
 
+          {editando && relacionados.length > 0 && (
+            <div className={`rounded-2xl border p-3 transition ${aplicarIds.length ? 'border-emerald-200 bg-emerald-50/50' : 'border-slate-200'}`}>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-medium text-slate-700">
+                  <Icon name="Repeat" size={15} className="text-emerald-600" />
+                  Aplicar também em
+                </div>
+                <span className="text-[11px] text-slate-500">{aplicarIds.length} de {relacionados.length}</span>
+              </div>
+              <p className="text-[11px] text-slate-400 mt-1">Há {relacionados.length} lançamento{relacionados.length !== 1 ? 's' : ''} {relacionados.length !== 1 ? 'iguais' : 'igual'} a este. O que você mudar aqui (descrição, categoria, valor, dia, mês e conta) vale para os marcados. Pago/não pago não muda.</p>
+              <div className="flex flex-wrap gap-1.5 mt-2">
+                {[
+                  ['Só este', []],
+                  [`Próximos (${proximos.length})`, proximos],
+                  [`Em aberto (${abertos.length})`, abertos],
+                  [`Todos (${relacionados.length})`, relacionados],
+                ].map(([rot, lista]) => {
+                  const ativo = lista.length === aplicarIds.length && lista.every((l) => aplicarIds.includes(l.id));
+                  return (
+                    <button key={rot} onClick={() => marcarIds(lista)} className={`text-[11px] px-2 py-1 rounded-md border ${ativo ? 'bg-emerald-600 border-emerald-600 text-onac' : 'bg-card border-slate-200 text-slate-600 hover:border-emerald-300'}`}>{rot}</button>
+                  );
+                })}
+                <button onClick={() => setVerRelacionados((v) => !v)} className="text-[11px] px-2 py-1 rounded-md text-emerald-700 hover:underline">{verRelacionados ? 'Esconder lista' : 'Escolher um a um'}</button>
+              </div>
+              {verRelacionados && (
+                <div className="mt-2 max-h-48 overflow-y-auto pf-scroll border border-slate-100 rounded-xl bg-card divide-y divide-slate-50">
+                  {relacionados.map((l) => (
+                    <label key={l.id} className="flex items-center gap-2 px-2.5 py-1.5 text-xs cursor-pointer hover:bg-emerald-50/50">
+                      <input type="checkbox" checked={aplicarIds.includes(l.id)} onChange={() => alternarId(l.id)} className="accent-emerald-600 w-3.5 h-3.5" />
+                      <span className="pf-num text-slate-500 w-[68px] shrink-0">{formatDateBR(l.data)}</span>
+                      <span className="truncate flex-1 text-slate-600">{l.descricao}{l.categoria !== form.categoria ? <span className="text-slate-400"> · {l.categoria}</span> : null}</span>
+                      {l.quitado && <span className="text-[10px] text-emerald-600 shrink-0">{tipo === 'pagar' ? 'pago' : 'recebido'}</span>}
+                      <span className="pf-num text-slate-700 shrink-0">{formatBRL(l.valor)}</span>
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {!editando && (
             <div className={`rounded-2xl border p-3 transition ${recorrente ? 'border-emerald-200 bg-emerald-50/50' : 'border-slate-200'}`}>
               <div className="flex items-center justify-between gap-2">
@@ -1472,7 +1573,7 @@ function TransactionModal({ open, onClose, onSave, categorias, tipo, initial, mo
           disabled={!valid}
           className="w-full mt-5 bg-emerald-600 disabled:bg-slate-200 disabled:text-slate-400 text-onac rounded-xl py-3 text-sm font-medium hover:bg-emerald-700 transition"
         >
-          {editando ? 'Salvar' : datas.length > 1 ? `Criar ${datas.length} lançamentos` : 'Salvar'}
+          {editando ? (aplicarIds.length ? `Salvar este e mais ${aplicarIds.length}` : 'Salvar') : datas.length > 1 ? `Criar ${datas.length} lançamentos` : 'Salvar'}
         </button>
       </div>
     </div>
@@ -1592,9 +1693,12 @@ function itensDoGrupoCartao(t, cartaoTransacoes) {
     if (m && t.tipo === 'pagar') { mk = t.data.slice(0, 7); categoria = m[1]; }
   }
   if (!mk) return null;
-  return (cartaoTransacoes || [])
+  const itens = (cartaoTransacoes || [])
     .filter((c) => (c.mesFatura || c.data.slice(0, 7)) === mk && c.categoria === categoria)
     .sort((a, b) => a.data.localeCompare(b.data));
+  // "Cartão - Gympass Day" e afins (lançados à mão, sem fatura importada) não têm compras para mostrar.
+  if (!t.grupoCartao && !itens.length) return null;
+  return itens;
 }
 
 function GrupoCartaoInfo({ itens, valorLancamento }) {
@@ -1939,7 +2043,7 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, contas =
   const [filtroQuitadoCol, setFiltroQuitadoCol] = usePersistentState(`${p}:fQuitado`, []);
   const [valorMin, setValorMin] = usePersistentState(`${p}:vMin`, '');
   const [valorMax, setValorMax] = usePersistentState(`${p}:vMax`, '');
-  const [filtroContaCol, setFiltroContaCol] = usePersistentState(`${p}:fConta`, []);
+  const [filtroContaCol, setFiltroContaCol] = useFiltroLembrado(`${p}:fConta`, []);
   const [selecionados, setSelecionados] = useState([]);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState(null);
@@ -2037,20 +2141,43 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, contas =
   const toggleSel = (id) => setSelecionados((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
   const toggleTodos = () => setSelecionados(todosSelecionados ? [] : filtrados.map((t) => t.id));
 
-  const filtrosColunaAtivos = filtroStatusCol.length + filtroQuitadoCol.length + filtroContaCol.length + (valorMin !== '' ? 1 : 0) + (valorMax !== '' ? 1 : 0);
-  const limparFiltrosColuna = () => { setFiltroStatusCol([]); setFiltroQuitadoCol([]); setFiltroContaCol([]); setValorMin(''); setValorMax(''); };
+  // O filtro de conta fica de fora: ele é lembrado e tem botão próprio lá em cima.
+  const filtrosColunaAtivos = filtroStatusCol.length + filtroQuitadoCol.length + (valorMin !== '' ? 1 : 0) + (valorMax !== '' ? 1 : 0);
+  const limparFiltrosColuna = () => { setFiltroStatusCol([]); setFiltroQuitadoCol([]); setValorMin(''); setValorMax(''); };
 
   const openNew = () => { setEditing(null); setModoModal('novo'); setModalOpen(true); };
   const openEdit = (t) => { setEditing(t); setModoModal('editar'); setModalOpen(true); };
   const openDuplicar = (t) => { setEditing(t); setModoModal('duplicar'); setModalOpen(true); };
 
-  const handleSave = (dados, datas) => {
+  const handleSave = (dados, datas, outros = []) => {
     const { _desloc, ...data } = dados;
     const ajustar = (l) => comMesRef(l, somarMeses(l.data.slice(0, 7), _desloc || 0));
     if (modoModal === 'editar' && editing) {
       const editado = ajustar({ ...editing, ...data });
       if (!data.contaId) delete editado.contaId;
-      onEdit(editado);
+      if (!outros.length) { onEdit(editado); setModalOpen(false); return; }
+      // Leva para os outros só o que mudou neste lançamento.
+      const deslocDe = (l) => (l.mesRef ? (Number(l.mesRef.slice(0, 4)) * 12 + Number(l.mesRef.slice(5, 7))) - (Number(l.data.slice(0, 4)) * 12 + Number(l.data.slice(5, 7))) : 0);
+      const mudou = {
+        descricao: editado.descricao !== editing.descricao,
+        categoria: editado.categoria !== editing.categoria,
+        valor: Number(editado.valor) !== Number(editing.valor),
+        conta: (editado.contaId || '') !== (editing.contaId || ''),
+        dia: editado.data.slice(8, 10) !== editing.data.slice(8, 10),
+        desloc: (_desloc || 0) !== deslocDe(editing),
+      };
+      const demais = outros.map((l) => {
+        const desl = mudou.desloc ? (_desloc || 0) : deslocDe(l);
+        let n = { ...l };
+        if (mudou.descricao) n.descricao = editado.descricao;
+        if (mudou.categoria) n.categoria = editado.categoria;
+        if (mudou.valor) n.valor = editado.valor;
+        if (mudou.conta) { if (editado.contaId) n.contaId = editado.contaId; else delete n.contaId; }
+        if (mudou.dia) n.data = comDiaDoMes(l.data, editado.data.slice(8, 10));
+        n = comMesRef(n, somarMeses(n.data.slice(0, 7), desl));
+        return n;
+      });
+      onEditMany([editado, ...demais]);
     } else if (datas.length > 1) {
       const recorrenciaId = uid();
       onAdd(datas.map((d) => ajustar({ ...data, id: uid(), data: d, recorrenciaId })));
@@ -2065,6 +2192,20 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, contas =
   const colProps = { ordem, onOrdenar: setOrdem };
   const nomeConta = (id) => (contas.find((c) => c.id === id) || {}).nome || '';
   const mostrarConta = contas.length > 0 || doTipo.some((t) => t.contaId);
+  const nomesContas = [...contas.map((c) => c.nome), 'Sem conta'];
+  // Filtro salvo com o nome de uma conta que não existe mais não pode esconder tudo.
+  useEffect(() => {
+    if (contas.length && filtroContaCol.length && filtroContaCol.some((n) => !nomesContas.includes(n))) setFiltroContaCol(filtroContaCol.filter((n) => nomesContas.includes(n)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contas]);
+  const relacionadosEdit = useMemo(
+    () => (modalOpen && modoModal === 'editar' && editing ? lancamentosRelacionados(editing, lancamentos) : []),
+    [modalOpen, modoModal, editing, lancamentos],
+  );
+  const relacionadosExcluir = useMemo(
+    () => (confirmar && confirmar.itens.length === 1 ? lancamentosRelacionados(confirmar.itens[0], lancamentos) : []),
+    [confirmar, lancamentos],
+  );
 
   return (
     <div className="pb-24">
@@ -2100,6 +2241,15 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, contas =
           </div>
         )}
         <CategoryMultiSelect categorias={categorias} selected={categoriasSel} onChange={setCategoriasSel} />
+        {mostrarConta && (
+          <CategoryMultiSelect
+            categorias={nomesContas}
+            selected={filtroContaCol}
+            onChange={setFiltroContaCol}
+            icone="Landmark"
+            rotulos={{ todas: 'Todas as contas', um: 'conta', varios: 'contas', mostrarNome: true, limpar: 'Mostrar todas as contas' }}
+          />
+        )}
         {gerenciarCategorias && (
           <button
             onClick={() => setCategoriasOpen(true)}
@@ -2212,7 +2362,7 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, contas =
                     }}
                   />
                   <CabecalhoColuna {...colProps} label="Categoria" coluna="categoria" tipoDado="texto" valores={categorias} selecionados={categoriasSel} onFiltrar={setCategoriasSel} className="hidden sm:table-cell" />
-                  {mostrarConta && <CabecalhoColuna {...colProps} label="Conta" coluna="conta" tipoDado="texto" valores={[...contas.map((c) => c.nome), 'Sem conta']} selecionados={filtroContaCol} onFiltrar={setFiltroContaCol} className="hidden md:table-cell" />}
+                  {mostrarConta && <CabecalhoColuna {...colProps} label="Conta" coluna="conta" tipoDado="texto" valores={nomesContas} selecionados={filtroContaCol} onFiltrar={setFiltroContaCol} className="hidden md:table-cell" />}
                   <CabecalhoColuna
                     {...colProps} label="Valor" coluna="valor" tipoDado="num" className="text-right"
                     extra={{
@@ -2328,8 +2478,21 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, contas =
         onClose={() => setMassaOpen(false)}
         onSave={(editados) => { onEditMany(editados); setMassaOpen(false); setSelecionados([]); }}
       />
+      {confirmar && confirmar.itens.length === 1 && relacionadosExcluir.length > 0 && (
+        <ExcluirComParcelasModal
+          item={confirmar.itens[0]}
+          relacionados={relacionadosExcluir}
+          tipo={tipo}
+          onClose={() => setConfirmar(null)}
+          onConfirm={(ids) => {
+            if (ids.length === 1) onDelete(lancamentos.find((x) => x.id === ids[0])); else onDeleteMany(ids);
+            setSelecionados((s) => s.filter((id) => !ids.includes(id)));
+            setConfirmar(null);
+          }}
+        />
+      )}
       <ConfirmModal
-        open={!!confirmar}
+        open={!!confirmar && !(confirmar.itens.length === 1 && relacionadosExcluir.length > 0)}
         titulo={confirmar && confirmar.itens.length > 1 ? `Excluir ${confirmar.itens.length} lançamentos?` : 'Excluir lançamento?'}
         texto={confirmar ? (confirmar.itens.length > 1
           ? `Total de ${formatBRL(confirmar.itens.reduce((s, x) => s + x.valor, 0))}. Essa ação não pode ser desfeita.`
@@ -2353,7 +2516,75 @@ function ContasTable({ tipo, categorias, lancamentos, cartaoTransacoes, contas =
         initial={editing}
         modo={modoModal}
         contas={contas}
+        relacionados={relacionadosEdit}
       />
+    </div>
+  );
+}
+
+// Excluir um lançamento que se repete: escolhe quais parcelas apagar.
+function ExcluirComParcelasModal({ item, relacionados, tipo, onClose, onConfirm }) {
+  const [ids, setIds] = useState([item.id]);
+  const todos = [item, ...relacionados].sort((a, b) => a.data.localeCompare(b.data));
+  const proximos = todos.filter((l) => l.data >= item.data);
+  const abertos = todos.filter((l) => !l.quitado);
+  const marcados = todos.filter((l) => ids.includes(l.id));
+  const comExtrato = marcados.filter((l) => l.extratoId).length;
+  useEffect(() => {
+    const tecla = (e) => { if (e.key === 'Escape') onClose(); };
+    document.addEventListener('keydown', tecla);
+    return () => document.removeEventListener('keydown', tecla);
+  }, [onClose]);
+  const alternar = (id) => setIds((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
+  const atalhos = [
+    ['Só este', [item]],
+    [`Este e os próximos (${proximos.length})`, proximos],
+    [`Em aberto (${abertos.length})`, abertos],
+    [`Todos (${todos.length})`, todos],
+  ];
+  return (
+    <div className="fixed inset-0 z-40 flex items-end sm:items-center justify-center bg-[#0b1220]/50 backdrop-blur-sm p-0 sm:p-4" onMouseDown={onClose}>
+      <div className="bg-card rounded-t-3xl sm:rounded-2xl w-full sm:max-w-md max-h-[90vh] flex flex-col pf-fade" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="p-5 pb-3">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-base font-semibold text-slate-800">Excluir lançamento</h3>
+              <p className="text-xs text-slate-500 mt-1">“{item.descricao}” se repete em {todos.length} lançamentos. Marque quais parcelas excluir.</p>
+            </div>
+            <button onClick={onClose} className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-slate-100 text-slate-400 shrink-0"><Icon name="X" size={18} /></button>
+          </div>
+          <div className="flex flex-wrap gap-1.5 mt-3">
+            {atalhos.map(([rot, lista]) => {
+              const ativo = lista.length === ids.length && lista.every((l) => ids.includes(l.id));
+              return (
+                <button key={rot} onClick={() => setIds(lista.map((l) => l.id))} className={`text-[11px] px-2 py-1 rounded-md border ${ativo ? 'bg-rose-600 border-rose-600 text-white' : 'bg-card border-slate-200 text-slate-600 hover:border-rose-300'}`}>{rot}</button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="overflow-y-auto pf-scroll px-5 flex-1">
+          <div className="border border-slate-100 rounded-xl divide-y divide-slate-50">
+            {todos.map((l) => (
+              <label key={l.id} className={`flex items-center gap-2 px-3 py-2 text-xs cursor-pointer ${ids.includes(l.id) ? 'bg-rose-50/60' : 'hover:bg-slate-50'}`}>
+                <input type="checkbox" checked={ids.includes(l.id)} onChange={() => alternar(l.id)} className="accent-rose-600 w-4 h-4" />
+                <span className="pf-num text-slate-500 w-[70px] shrink-0">{formatDateBR(l.data)}</span>
+                <span className="truncate flex-1 text-slate-700">{l.descricao}{l.id === item.id ? <span className="text-slate-400"> (este)</span> : null}</span>
+                {l.quitado && <span className="text-[10px] text-emerald-600 shrink-0">{tipo === 'pagar' ? 'pago' : 'recebido'}</span>}
+                <span className="pf-num text-slate-700 shrink-0">{formatBRL(l.valor)}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+        <div className="p-5 pt-3">
+          {comExtrato > 0 && <p className="text-[11px] text-amber-700 bg-amber-50 rounded-lg px-2.5 py-1.5 mb-2">{comExtrato} dos marcados já {comExtrato > 1 ? 'estão conciliados' : 'está conciliado'} com o extrato do banco.</p>}
+          <div className="flex gap-2">
+            <button onClick={onClose} className="flex-1 border border-slate-200 rounded-xl py-2.5 text-sm text-slate-600">Cancelar</button>
+            <button onClick={() => onConfirm(ids)} disabled={!ids.length} className="flex-1 bg-rose-600 disabled:bg-slate-200 text-white rounded-xl py-2.5 text-sm font-medium">
+              Excluir {ids.length} · {formatBRL(marcados.reduce((s, l) => s + l.valor, 0))}
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
@@ -5450,15 +5681,55 @@ function finOrdenar(lista) {
 }
 
 // Recalcula o saldo devedor linha a linha. Quando o saldo do extrato foi informado, ele prevalece.
+// Parcelas que vieram de A Pagar só têm o valor pago: juros e seguros são estimados pela taxa do contrato.
 function finHistorico(lancamentos, cfg) {
   const tr = finNum(cfg.trMensal) / 100;
+  const i = Math.pow(1 + finNum(cfg.taxaAnual) / 100, 1 / 12) - 1;
   let saldo = finNum(cfg.valorFinanciado);
-  return finOrdenar(lancamentos).map((r) => {
+  return finOrdenar(lancamentos).map((r0) => {
+    let r = r0;
+    if (r.auto && r.t === 'parcela' && r.amort == null) {
+      const s = saldo * (1 + tr);
+      const juros = finR2(s * i); const mip = finR2(s * finNum(cfg.mipTaxa));
+      const dfi = finNum(cfg.dfi); const tar = finNum(cfg.tarifa);
+      r = { ...r, juros, mip, dfi, tar, amort: finR2(finNum(r.pago) - juros - mip - dfi - tar) };
+    }
     if (r.saldo !== undefined && r.saldo !== null && r.saldo !== '') saldo = finNum(r.saldo);
     else if (r.t === 'parcela') saldo = saldo * (1 + tr) - finNum(r.amort);
     else saldo = saldo - finNum(r.amort);
     return { ...r, saldoCalc: Math.max(saldo, 0) };
   });
+}
+
+// Pagamentos da casa lançados em A Pagar entram sozinhos no financiamento, depois do último lançamento feito aqui:
+// "Abatimento Casa" = amortização extra; parcela da casa (categoria Financiamentos) = parcela do mês.
+const FIN_RE_PARCELA = /casa|im[oó]vel|santander|habita/i;
+function finTipoDoLancamento(l) {
+  if (!l || l.tipo !== 'pagar') return null;
+  if (l.categoria === 'Abatimento Casa') return 'extra';
+  if (l.categoria === 'Financiamentos' && FIN_RE_PARCELA.test(l.descricao || '') && !/cons[oó]rcio/i.test(l.descricao || '')) return 'parcela';
+  return null;
+}
+// Até o extrato do banco (set/2026) o histórico já está aqui; daí em diante vem de A Pagar.
+const FIN_AUTO_DESDE = '2026-09-12';
+function finAutoDosLancamentos(lancsPrincipais, manuais) {
+  const ultimo = FIN_AUTO_DESDE;
+  const mesesManuais = new Set(manuais.map((r) => `${r.t}|${finChaveData(r).slice(0, 7)}`));
+  const ligados = new Set(manuais.map((r) => r.lancId).filter(Boolean));
+  const autos = (lancsPrincipais || [])
+    .filter((l) => l.quitado && finTipoDoLancamento(l))
+    .map((l) => ({ l, t: finTipoDoLancamento(l), pag: l.pagoEm || l.data }))
+    .filter((x) => x.pag > ultimo && !ligados.has(x.l.id) && !mesesManuais.has(`${x.t}|${x.pag.slice(0, 7)}`))
+    .map(({ l, t, pag }) => {
+      const base = { id: `auto:${l.id}`, auto: true, lancId: l.id, t, pag, pago: finNum(l.valor), obs: `Lançado em A Pagar: ${l.descricao}` };
+      return t === 'extra' ? { ...base, venc: pag, amort: finNum(l.valor) } : { ...base, venc: `${pag.slice(0, 7)}-10` };
+    });
+  // Número da parcela: segue a parcela anterior (lançada aqui ou vinda de A Pagar).
+  let n = 0;
+  finOrdenar([...manuais.filter((r) => r.t === 'parcela'), ...autos.filter((r) => r.t === 'parcela')]).forEach((r) => {
+    if (r.auto) { n += 1; r.n = n; } else n = finNum(r.n) || n + 1;
+  });
+  return autos;
 }
 
 // Projeção mês a mês. Sem amortização extra: SAC do banco (amortização = saldo / prazo restante).
@@ -5497,9 +5768,10 @@ function finProjetar({ saldo, extra, cfg, parcelaRef, prazoRem, inicio }) {
   return { linhas, meses: linhas.length, quitacao: linhas.length ? linhas[linhas.length - 1].venc : null, juros, principal, total, encargos: total - juros - principal };
 }
 
-function finCalcular(dados, extraSimulado) {
+function finCalcular(dados, extraSimulado, lancsPrincipais = []) {
   const cfg = { ...FIN_CONFIG_PADRAO, ...(dados.config || {}) };
-  const hist = finHistorico(dados.lancamentos || [], cfg);
+  const manuais = dados.lancamentos || [];
+  const hist = finHistorico([...manuais, ...finAutoDosLancamentos(lancsPrincipais, manuais)], cfg);
   const parcelas = hist.filter((r) => r.t === 'parcela');
   const ultimaParcela = parcelas[parcelas.length - 1];
   const saldoAtual = hist.length ? hist[hist.length - 1].saldoCalc : finNum(cfg.valorFinanciado);
@@ -5833,7 +6105,7 @@ function FinConfigModal({ open, onClose, onSave, cfg }) {
   );
 }
 
-function FinanciamentoTab({ dados, onSave }) {
+function FinanciamentoTab({ dados, onSave, lancamentos = [] }) {
   const [extraSim, setExtraSim] = useState(null);
   const [filtro, setFiltro] = usePersistentState('fin:filtro', 'pagos');
   const [cenarioTabela, setCenarioTabela] = usePersistentState('fin:cenario', 'plano');
@@ -5842,7 +6114,7 @@ function FinanciamentoTab({ dados, onSave }) {
   const [editando, setEditando] = useState(null);
   const [cfgOpen, setCfgOpen] = useState(false);
 
-  const calc = useMemo(() => finCalcular(dados, extraSim), [dados, extraSim]);
+  const calc = useMemo(() => finCalcular(dados, extraSim, lancamentos), [dados, extraSim, lancamentos]);
   const { cfg, hist, pago, plano, banco, simulado, saldoAtual } = calc;
   const extraSimValor = extraSim == null ? finNum(cfg.extraPlano) : extraSim;
 
@@ -6079,7 +6351,12 @@ function FinanciamentoTab({ dados, onSave }) {
                       <td className="px-2 py-1.5 text-right">{proj ? v(r.valor) : ''}</td>
                       <td className="px-2 py-1.5 text-right">{v(r.saldoCalc)}</td>
                       <td className="px-1 py-1 whitespace-nowrap">
-                        {!proj && (
+                        {!proj && r.auto && (
+                          <span title="Veio de A Pagar. Para mudar, edite o lançamento lá." className="inline-flex items-center gap-1 text-[10px] text-sky-700 bg-sky-50 border border-sky-100 rounded px-1.5 py-0.5">
+                            <Icon name="Link" size={10} /> A Pagar
+                          </span>
+                        )}
+                        {!proj && !r.auto && (
                           <div className="flex gap-0.5 justify-end">
                             <button onClick={() => { setEditando(r); setLinhaOpen(true); }} title="Editar" className="w-6 h-6 flex items-center justify-center rounded text-slate-400 hover:text-emerald-600 hover:bg-emerald-50"><Icon name="Pencil" size={12} /></button>
                             <button onClick={() => excluirLinha(r)} title="Excluir" className="w-6 h-6 flex items-center justify-center rounded text-slate-400 hover:text-red-500 hover:bg-red-50"><Icon name="Trash2" size={12} /></button>
@@ -6102,7 +6379,7 @@ function FinanciamentoTab({ dados, onSave }) {
             </table>
           </div>
         )}
-        <p className="text-[10px] text-slate-400 mt-2">* passe o mouse no histórico para ver a observação. Histórico importado do extrato Santander de 13/10/2026; a linha repetida da parcela 25 (11/12/2025) não foi incluída.</p>
+        <p className="text-[10px] text-slate-400 mt-2">* passe o mouse no histórico para ver a observação. Histórico importado do extrato Santander de 13/10/2026; a linha repetida da parcela 25 (11/12/2025) não foi incluída. A partir de out/2026, a parcela da casa (categoria Financiamentos) e o Abatimento Casa marcados como pagos em A Pagar entram aqui sozinhos (marcados “A Pagar”); juros e seguros dessas parcelas são estimados pela taxa do contrato.</p>
       </Card>
 
       <FinRegistrarMesModal open={mesOpen} onClose={() => setMesOpen(false)} onSave={addVarios} calc={calc} />
@@ -6189,7 +6466,7 @@ function LinhaConfig({ titulo, texto, local, children }) {
   );
 }
 
-function ConfiguracoesTab({ aparencia, onSalvar, modo, onModo, escala, onEscala, intervalo, onIntervalo, gerenciarCategorias, onBaixarBackup, baixandoBackup, ultimoBackup, onReorganizar }) {
+function ConfiguracoesTab({ aparencia, onSalvar, modo, onModo, escala, onEscala, intervalo, onIntervalo, gerenciarCategorias, onBaixarBackup, baixandoBackup, ultimoBackup, onReorganizar, onAjustesAno }) {
   const aviso = aparencia.aviso || { ativo: true, texto: 'Vamos para o RJ' };
   const presets = (window.pfTema && window.pfTema.PRESETS) || {};
   const fontes = (window.pfTema && window.pfTema.FONTES) || {};
@@ -6424,6 +6701,9 @@ function ConfiguracoesTab({ aparencia, onSalvar, modo, onModo, escala, onEscala,
         {onReorganizar && (
           <button onClick={onReorganizar} className="mt-3 text-xs font-medium text-emerald-700 hover:underline">Reorganizar categorias de despesa (Moradia, Saúde, Internet…)</button>
         )}
+        {onAjustesAno && (
+          <button onClick={onAjustesAno} className="mt-3 ml-4 text-xs font-medium text-emerald-700 hover:underline">Ajustes de {AJUSTES_ANO}: cartão, projeções e orçamento</button>
+        )}
       </Card>
 
       <Card className="p-5">
@@ -6581,6 +6861,205 @@ function ReorganizarCategoriasModal({ previa, onClose, onAplicar }) {
           <button onClick={() => onAplicar(marcadas)} className="flex-1 bg-emerald-600 text-onac rounded-xl py-2.5 text-sm font-medium">
             Aplicar ({marcadas.reduce((s, p) => s + qtd(p), 0)} itens)
           </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ------------- Ajustes de 2027: conta do cartão, projeções e orçamento ------------- */
+
+const AJUSTES_VERSAO = 'ajustes-2027-01';
+const AJUSTES_ANO = '2027';
+const AJUSTES_MESES = Array.from({ length: 12 }, (_, i) => `${AJUSTES_ANO}-${pad2(i + 1)}`);
+const AJUSTES_RECEITA_YCARO = 10000;
+// Séries que acabam antes de dezembro de propósito (não são completadas nem igualadas).
+const AJUSTES_EXCECOES = /beb[eê] reborn/i;
+// Correções de categoria pedidas além do "igual a janeiro".
+const AJUSTES_CATEGORIA = [{ re: /^cart[aã]o - combust/i, categoria: 'Combustível' }];
+
+function previaAjustes2027(lancamentos, contas, grupos) {
+  const contaCartao = contaCartaoDe(contas);
+  const no2027 = (l) => mesDe(l).slice(0, 4) >= AJUSTES_ANO;
+
+  // 1) Projeções de despesa iguais à de janeiro (ou à primeira do ano, para o que começa depois).
+  const series = {};
+  lancamentos.filter((l) => l.tipo === 'pagar' && l.recorrenciaId && no2027(l)).forEach((l) => { (series[l.recorrenciaId] = series[l.recorrenciaId] || []).push(l); });
+  const projecoes = [];
+  const mudancas = new Map(); // id -> campos novos
+  Object.values(series).forEach((lista) => {
+    lista.sort((a, b) => a.data.localeCompare(b.data));
+    const ref = lista.find((l) => mesDe(l) === AJUSTES_MESES[0]) || lista[0];
+    if (AJUSTES_EXCECOES.test(ref.descricao || '')) return;
+    const corrCat = AJUSTES_CATEGORIA.find((c) => c.re.test(ref.descricao || ''));
+    const alvo = { descricao: ref.descricao, categoria: corrCat ? corrCat.categoria : ref.categoria, valor: ref.valor, dia: ref.data.slice(8, 10) };
+    const linhas = [];
+    lista.forEach((l) => {
+      if (l.quitado) return;
+      const campos = {};
+      if (l.descricao !== alvo.descricao) campos.descricao = alvo.descricao;
+      if (l.categoria !== alvo.categoria) campos.categoria = alvo.categoria;
+      if (Math.abs(l.valor - alvo.valor) >= 0.005) campos.valor = alvo.valor;
+      if (l.data.slice(8, 10) !== alvo.dia) campos.data = comDiaDoMes(l.data, alvo.dia);
+      if (Object.keys(campos).length) { linhas.push({ l, campos }); mudancas.set(l.id, campos); }
+    });
+    if (linhas.length) projecoes.push({ chave: ref.recorrenciaId, ref, alvo, linhas });
+  });
+  projecoes.sort((a, b) => a.alvo.descricao.localeCompare(b.alvo.descricao, 'pt-BR'));
+
+  const aplicarMudanca = (l) => {
+    const c = mudancas.get(l.id);
+    if (!c) return l;
+    const n = { ...l, ...c };
+    if (c.data && l.mesRef) {
+      const desl = (Number(l.mesRef.slice(0, 4)) * 12 + Number(l.mesRef.slice(5, 7))) - (Number(l.data.slice(0, 4)) * 12 + Number(l.data.slice(5, 7)));
+      return comMesRef(n, somarMeses(n.data.slice(0, 7), desl));
+    }
+    return n;
+  };
+  const depois = lancamentos.map(aplicarMudanca);
+
+  // 2) Despesas "Cartão - ..." que vão para a conta Cartão de Crédito.
+  const cartao = depois.filter((l) => ehLancCartao(l) && (!contaCartao || l.contaId !== contaCartao.id));
+
+  // 3) Orçamento do ano: contas a pagar de janeiro em todos os meses.
+  // Séries que acabam no meio do ano saem depois do último mês; as que começam depois de janeiro entram no mês delas.
+  const fora = (cat) => (grupos[cat] || '') === 'fora';
+  const pagar27 = depois.filter((l) => l.tipo === 'pagar' && no2027(l) && !fora(l.categoria));
+  const jan = pagar27.filter((l) => mesDe(l) === AJUSTES_MESES[0]);
+  const serieJan = new Set(jan.map((l) => l.recorrenciaId).filter(Boolean));
+  const ultimoMes = {};
+  pagar27.forEach((l) => { if (l.recorrenciaId) ultimoMes[l.recorrenciaId] = [ultimoMes[l.recorrenciaId] || '', mesDe(l)].sort().pop(); });
+  const orcamento = {}; // categoria -> { mk: valor }
+  const somar = (cat, mk, v) => { orcamento[cat] = orcamento[cat] || {}; orcamento[cat][mk] = Math.round(((orcamento[cat][mk] || 0) + v) * 100) / 100; };
+  AJUSTES_MESES.forEach((mk) => {
+    jan.forEach((l) => { if (!l.recorrenciaId || ultimoMes[l.recorrenciaId] >= mk) somar(l.categoria, mk, l.valor); });
+    pagar27.filter((l) => mesDe(l) === mk && l.recorrenciaId && !serieJan.has(l.recorrenciaId)).forEach((l) => somar(l.categoria, mk, l.valor));
+  });
+  const receitaDay = {};
+  AJUSTES_MESES.forEach((mk) => {
+    receitaDay[mk] = Math.round(depois.filter((l) => l.tipo === 'receber' && l.categoria === 'Receitas Day' && mesDe(l) === mk).reduce((s, l) => s + l.valor, 0) * 100) / 100;
+  });
+  orcamento['Receitas Day'] = receitaDay;
+  orcamento['Receitas Ycaro'] = Object.fromEntries(AJUSTES_MESES.map((mk) => [mk, AJUSTES_RECEITA_YCARO]));
+
+  return { criarConta: !contaCartao, cartao, projecoes, mudancas, orcamento, aplicarMudanca };
+}
+
+function AjustesAnoModal({ previa, orcamentosAtuais, onClose, onAplicar }) {
+  const [blocos, setBlocos] = useState({ cartao: true, projecoes: true, orcamento: true });
+  const [abertos, setAbertos] = useState({});
+  const alternar = (k) => setBlocos((b) => ({ ...b, [k]: !b[k] }));
+  const abrir = (k) => setAbertos((a) => ({ ...a, [k]: !a[k] }));
+  const qtdProj = previa.projecoes.reduce((s, p) => s + p.linhas.length, 0);
+  const rotCampo = { descricao: 'descrição', categoria: 'categoria', valor: 'valor', data: 'dia' };
+  const catsOrc = Object.keys(previa.orcamento).sort((a, b) => {
+    const r = (c) => (/^Receitas/.test(c) ? 0 : 1);
+    return r(a) - r(b) || a.localeCompare(b, 'pt-BR');
+  });
+  const mesesCurtos = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+  const totalDespesas = (mk) => catsOrc.filter((c) => !/^Receitas/.test(c)).reduce((s, c) => s + (previa.orcamento[c][mk] || 0), 0);
+  const Bloco = ({ id, titulo, texto, children, vazio }) => (
+    <div className={`border rounded-2xl ${blocos[id] && !vazio ? 'border-emerald-200 bg-emerald-50/30' : 'border-slate-200'}`}>
+      <div className="flex items-start gap-3 p-3">
+        <input type="checkbox" disabled={vazio} checked={blocos[id] && !vazio} onChange={() => alternar(id)} className="accent-emerald-600 w-4 h-4 mt-0.5" />
+        <div className="flex-1 min-w-0">
+          <div className="text-sm font-semibold text-slate-800">{titulo}</div>
+          <div className="text-xs text-slate-500 mt-0.5">{texto}</div>
+          {!vazio && <button onClick={() => abrir(id)} className="text-[11px] font-medium text-emerald-700 mt-1 hover:underline">{abertos[id] ? 'Esconder detalhes' : 'Ver detalhes'}</button>}
+        </div>
+      </div>
+      {abertos[id] && !vazio && <div className="px-3 pb-3">{children}</div>}
+    </div>
+  );
+  return (
+    <div className="fixed inset-0 z-40 flex items-end sm:items-center justify-center bg-[#0b1220]/50 backdrop-blur-sm p-0 sm:p-4">
+      <div className="bg-card rounded-t-3xl sm:rounded-2xl w-full sm:max-w-3xl max-h-[92vh] flex flex-col pf-fade">
+        <div className="p-5 pb-3 border-b border-slate-100 flex items-start justify-between gap-3">
+          <div>
+            <h3 className="text-base font-semibold text-slate-800">Ajustes de {AJUSTES_ANO}</h3>
+            <p className="text-xs text-slate-500 mt-1">Confira cada parte. Nada muda até você tocar em Aplicar; desmarque o que não quiser.</p>
+          </div>
+          <button onClick={onClose} className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-slate-100 text-slate-400 shrink-0"><Icon name="X" size={18} /></button>
+        </div>
+        <div className="overflow-y-auto pf-scroll px-5 py-4 space-y-3 flex-1">
+          <Bloco
+            id="cartao"
+            titulo="Conta Cartão de Crédito"
+            vazio={!previa.criarConta && previa.cartao.length === 0}
+            texto={`${previa.criarConta ? 'Cria a conta “Cartão de Crédito” e coloca nela ' : 'Coloca na conta Cartão de Crédito '}${previa.cartao.length} despesa${previa.cartao.length !== 1 ? 's' : ''} lançada${previa.cartao.length !== 1 ? 's' : ''} como “Cartão - …”. Daqui em diante, toda despesa “Cartão - …” já entra nessa conta. Ela não aparece nos saldos bancários nem na conciliação.`}
+          >
+            <div className="max-h-48 overflow-y-auto pf-scroll border border-slate-100 rounded-xl bg-card divide-y divide-slate-50 text-xs">
+              {previa.cartao.map((l) => (
+                <div key={l.id} className="flex items-center gap-2 px-2.5 py-1.5">
+                  <span className="pf-num text-slate-500 w-[68px] shrink-0">{formatDateBR(l.data)}</span>
+                  <span className="truncate flex-1 text-slate-700">{l.descricao}</span>
+                  <span className="pf-num text-slate-600 shrink-0">{formatBRL(l.valor)}</span>
+                </div>
+              ))}
+            </div>
+          </Bloco>
+          <Bloco
+            id="projecoes"
+            titulo={`Projeções de ${AJUSTES_ANO} iguais a janeiro`}
+            vazio={qtdProj === 0}
+            texto={qtdProj ? `${qtdProj} lançamento${qtdProj !== 1 ? 's' : ''} em aberto de ${previa.projecoes.length} despesa${previa.projecoes.length !== 1 ? 's' : ''} que se repete${previa.projecoes.length !== 1 ? 'm' : ''} ficam com a descrição, categoria, valor e dia de janeiro. “Cartão - Combustível” passa para a categoria Combustível. Bebe Reborn continua terminando em maio. Receitas não mudam.` : 'Todas as despesas projetadas já estão iguais a janeiro.'}
+          >
+            <div className="space-y-2">
+              {previa.projecoes.map((p) => (
+                <div key={p.chave} className="border border-slate-100 rounded-xl bg-card px-3 py-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-slate-700 truncate">{p.alvo.descricao}</span>
+                    <span className="text-slate-500 shrink-0">{p.alvo.categoria} · {formatBRL(p.alvo.valor)} · dia {p.alvo.dia}</span>
+                  </div>
+                  <div className="text-slate-500 mt-1">
+                    {p.linhas.length} {p.linhas.length !== 1 ? 'meses' : 'mês'}: {[...new Set(p.linhas.flatMap((x) => Object.keys(x.campos)))].map((c) => {
+                      const antes = [...new Set(p.linhas.filter((x) => x.campos[c] != null).map((x) => (c === 'valor' ? formatBRL(x.l.valor) : c === 'data' ? `dia ${x.l.data.slice(8, 10)}` : x.l[c])))];
+                      return `${rotCampo[c]} (hoje ${antes.join(', ')})`;
+                    }).join(' · ')}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </Bloco>
+          <Bloco
+            id="orcamento"
+            titulo={`Orçamento ${AJUSTES_ANO} mês a mês`}
+            vazio={false}
+            texto={`Despesas: as contas a pagar de janeiro viram a meta de todos os meses (a Escola Loly entra de fevereiro em diante e Bebe Reborn sai depois de maio). Receitas Day: o que está lançado em cada mês. Receitas Ycaro: ${formatBRL(AJUSTES_RECEITA_YCARO)} por mês, só no orçamento. Outras categorias com orçamento já preenchido ficam como estão.`}
+          >
+            <div className="overflow-x-auto pf-scroll border border-slate-100 rounded-xl bg-card">
+              <table className="text-[11px] min-w-[860px] w-full">
+                <thead>
+                  <tr className="text-slate-400 border-b border-slate-100">
+                    <th className="text-left px-2 py-1.5 font-medium">Categoria</th>
+                    {AJUSTES_MESES.map((mk, i) => <th key={mk} className="text-right px-1.5 py-1.5 font-medium">{mesesCurtos[i]}</th>)}
+                  </tr>
+                </thead>
+                <tbody>
+                  {catsOrc.map((c) => (
+                    <tr key={c} className="border-b border-slate-50">
+                      <td className={`px-2 py-1 whitespace-nowrap ${/^Receitas/.test(c) ? 'text-emerald-700 font-medium' : 'text-slate-700'}`}>{c}</td>
+                      {AJUSTES_MESES.map((mk) => {
+                        const v = previa.orcamento[c][mk] || 0;
+                        const atual = ((orcamentosAtuais || {})[c] || {})[mk];
+                        return <td key={mk} title={atual != null ? `Hoje: ${formatBRL(atual)}` : 'Hoje: sem orçamento'} className={`text-right px-1.5 py-1 pf-num ${atual != null && Math.abs(atual - v) >= 0.005 ? 'text-amber-700' : 'text-slate-600'}`}>{v ? formatInt(v) : '–'}</td>;
+                      })}
+                    </tr>
+                  ))}
+                  <tr className="font-semibold text-slate-700 bg-slate-50">
+                    <td className="px-2 py-1.5">Total despesas</td>
+                    {AJUSTES_MESES.map((mk) => <td key={mk} className="text-right px-1.5 py-1.5 pf-num">{formatInt(totalDespesas(mk))}</td>)}
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p className="text-[10px] text-slate-400 mt-1">Em laranja: muda o orçamento que já existe (passe o mouse para ver o valor de hoje).</p>
+          </Bloco>
+        </div>
+        <div className="p-5 pt-3 border-t border-slate-100 flex gap-2">
+          <button onClick={onClose} className="flex-1 border border-slate-200 rounded-xl py-2.5 text-sm text-slate-600">Agora não</button>
+          <button onClick={() => onAplicar(blocos)} disabled={!blocos.cartao && !blocos.projecoes && !blocos.orcamento} className="flex-1 bg-emerald-600 disabled:bg-slate-200 text-onac rounded-xl py-2.5 text-sm font-medium">Aplicar</button>
         </div>
       </div>
     </div>
@@ -6940,7 +7419,7 @@ function LinhaConciliacao({ item, conta, sug, ed, onEd, lancamentos, faturas, ma
 }
 
 function ConciliacaoTab({ lancamentos, banco, onImportar, onAplicar, onDesfazer, onRenomearConta, onRemoverConta, onSalvarTransferencias, gerenciarCategorias }) {
-  const contas = banco.contas || [];
+  const contas = contasBancarias(banco.contas);
   const itens = banco.itens || [];
   const nomesTransf = banco.transferencias || TRANSFERENCIAS_PADRAO;
   const [contaFiltro, setContaFiltro] = usePersistentState('conc:conta', 'todas');
@@ -7481,8 +7960,11 @@ function App({ usuario, onSair }) {
     lista.forEach((p) => persist(p.key, p.value, p.setter));
   };
 
-  const addLancamentos = (novos) => persist('lancamentos', [...lancamentos, ...novos], setLancamentos);
-  const editLancamento = (editado) => persist('lancamentos', lancamentos.map((t) => (t.id === editado.id ? editado : t)), setLancamentos);
+  // Despesas "Cartão - ..." sem conta escolhida ficam na conta Cartão de Crédito.
+  const contaCartao = contaCartaoDe(contaCorrente.contas);
+  const naContaCartao = (l) => comContaCartao(l, contaCartao);
+  const addLancamentos = (novos) => persist('lancamentos', [...lancamentos, ...novos.map(naContaCartao)], setLancamentos);
+  const editLancamento = (editado) => persist('lancamentos', lancamentos.map((t) => (t.id === editado.id ? naContaCartao(editado) : t)), setLancamentos);
   const toggleQuitado = (t) => persist('lancamentos', lancamentos.map((x) => (x.id === t.id ? { ...x, quitado: !x.quitado } : x)), setLancamentos);
   const duplicar = (t) => {
     const { extratoId, pagoEm, mesRef, ...semExtrato } = t;
@@ -7495,7 +7977,7 @@ function App({ usuario, onSair }) {
     persist('lancamentos', lancamentos.filter((x) => !set.has(x.id)), setLancamentos);
   };
   const editarVarios = (editados) => {
-    const mapa = new Map(editados.map((t) => [t.id, t]));
+    const mapa = new Map(editados.map((t) => [t.id, naContaCartao(t)]));
     persist('lancamentos', lancamentos.map((t) => mapa.get(t.id) || t), setLancamentos);
   };
 
@@ -7649,10 +8131,10 @@ function App({ usuario, onSair }) {
         })
         .filter((l) => !(l.id === origem.id && l.valor <= 0.005));
       if (!destino) {
-        lista = [...lista, {
+        lista = [...lista, naContaCartao({
           id: uid(), tipo: 'pagar', descricao: `Cartão - ${nova}`, categoria: nova,
           valor: arred(anterior.valor), data: `${mk}-01`, quitado: !!origem.quitado, grupoCartao: { mk, categoria: nova },
-        }];
+        })];
       }
       mexeuContas = true;
     });
@@ -7670,7 +8152,7 @@ function App({ usuario, onSair }) {
     }
   };
   const replicarCartaoEmContasPagar = (linhasPorCategoria, mk) => {
-    const novosLancamentos = linhasPorCategoria.map((l) => ({
+    const novosLancamentos = linhasPorCategoria.map((l) => naContaCartao({
       id: uid(), tipo: 'pagar', descricao: `Cartão - ${l.categoria}`, categoria: l.categoria,
       valor: l.valor, data: `${mk}-01`, quitado: false, grupoCartao: { mk, categoria: l.categoria },
     }));
@@ -7783,7 +8265,9 @@ function App({ usuario, onSair }) {
       const antes = [];
       const marcar = (l, extra = {}) => {
         antes.push({ id: l.id, quitado: !!l.quitado, valor: l.valor, categoria: l.categoria, mesRef: l.mesRef || null, contaId: l.contaId || null, pagoEm: l.pagoEm || null });
-        return comMesRef({ ...l, ...extra, quitado: true, contaId: it.contaId, extratoId: it.id, pagoEm: it.data }, d.mesRef);
+        // Compras do cartão continuam na conta Cartão de Crédito; o extrato só marca o pagamento da fatura.
+        const contaId = contaCartao && ehLancCartao(l) ? contaCartao.id : it.contaId;
+        return comMesRef({ ...l, ...extra, quitado: true, contaId, extratoId: it.id, pagoEm: it.data }, d.mesRef);
       };
       let status = 'ignorado';
       let lancIds = [];
@@ -7866,7 +8350,7 @@ function App({ usuario, onSair }) {
       if (a.mesRef) n.mesRef = a.mesRef;
       if (a.contaId) n.contaId = a.contaId;
       if (a.pagoEm) n.pagoEm = a.pagoEm;
-      return n;
+      return naContaCartao(n);
     });
     if (criados.length || (item.antes || []).length) persist('lancamentos', lista, setLancamentos);
     const itens = (contaCorrente.itens || []).map((x) => (x.id === item.id
@@ -7934,6 +8418,37 @@ function App({ usuario, onSair }) {
     if (orc !== orcamentos) persist('orcamentos', orc, setOrcamentos);
     persist('config', { ...config, categorias: { pagar, receber: CATEGORIAS_RECEBER, grupos }, reorganizacao: REORG_VERSAO }, setConfig);
     setReorgAberta(false);
+  };
+
+  // ---------------- Ajustes de 2027 ----------------
+  const [ajustesAberto, setAjustesAberto] = useState(false);
+  const ajustesPendentes = config.ajustesAno !== AJUSTES_VERSAO;
+  const previaAjustes = useMemo(
+    () => (ajustesAberto ? previaAjustes2027(lancamentos, contaCorrente.contas || [], gruposCategorias) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [ajustesAberto, lancamentos, contaCorrente.contas],
+  );
+  const aplicarAjustes = (blocos) => {
+    const prev = previaAjustes;
+    if (!prev) return;
+    let lista = lancamentos;
+    if (blocos.projecoes) lista = lista.map(prev.aplicarMudanca);
+    if (blocos.cartao) {
+      let conta = contaCartaoDe(contaCorrente.contas);
+      if (!conta) {
+        conta = { id: uid(), tipo: 'cartao', chave: CONTA_CARTAO_CHAVE, nome: 'Cartão de Crédito', banco: 'Cartão', saldo: 0, saldoData: '' };
+        salvarContaCorrente({ ...contaCorrente, contas: [...(contaCorrente.contas || []), conta] });
+      }
+      lista = lista.map((l) => (ehLancCartao(l) && l.contaId !== conta.id ? { ...l, contaId: conta.id } : l));
+    }
+    if (lista !== lancamentos) persist('lancamentos', lista, setLancamentos);
+    if (blocos.orcamento) {
+      const orc = { ...orcamentos };
+      Object.entries(prev.orcamento).forEach(([cat, meses]) => { orc[cat] = { ...(orc[cat] || {}), ...meses }; });
+      persist('orcamentos', orc, setOrcamentos);
+    }
+    persist('config', { ...config, ajustesAno: AJUSTES_VERSAO }, setConfig);
+    setAjustesAberto(false);
   };
 
   // ---------------- Cópia de segurança ----------------
@@ -8041,6 +8556,13 @@ function App({ usuario, onSair }) {
             <button onClick={() => setReorgAberta(true)} className="font-semibold bg-sky-600 text-white px-3 py-1.5 rounded-lg">Revisar</button>
           </div>
         )}
+        {!loading && tab === 'dashboard' && ajustesPendentes && (
+          <div className="mb-4 flex flex-wrap items-center gap-3 bg-sky-50 border border-sky-100 text-sky-800 text-xs rounded-xl px-3 py-2.5">
+            <Icon name="Sparkles" size={14} className="shrink-0" />
+            <span className="flex-1 min-w-[200px]">Ajustes de {AJUSTES_ANO} prontos para revisar: conta Cartão de Crédito, projeções iguais a janeiro e orçamento do ano mês a mês.</span>
+            <button onClick={() => setAjustesAberto(true)} className="font-semibold bg-sky-600 text-white px-3 py-1.5 rounded-lg">Revisar</button>
+          </div>
+        )}
         {!loading && tab === 'dashboard' && (diasSemBackup === null || diasSemBackup >= 30) && (
           <div className="mb-4 flex flex-wrap items-center gap-3 bg-amber-50 border border-amber-100 text-amber-800 text-xs rounded-xl px-3 py-2.5">
             <Icon name="Cloud" size={14} className="shrink-0" />
@@ -8077,7 +8599,7 @@ function App({ usuario, onSair }) {
                 onSetOrcamento={setOrcamento}
                 config={config}
                 onSetSaldoInicial={setSaldoInicial}
-                contas={contaCorrente.contas || []}
+                contas={contasBancarias(contaCorrente.contas)}
                 itensExtrato={contaCorrente.itens || []}
                 pendentesExtrato={pendentesExtrato}
                 onIrConciliacao={() => setTab('conciliacao')}
@@ -8165,7 +8687,7 @@ function App({ usuario, onSair }) {
               />
             )}
             {tab === 'financiamento' && (
-              <FinanciamentoTab dados={financiamento} onSave={salvarFinanciamento} />
+              <FinanciamentoTab dados={financiamento} onSave={salvarFinanciamento} lancamentos={lancamentos} />
             )}
             {tab === 'metas' && (
               <MetasTab
@@ -8191,6 +8713,7 @@ function App({ usuario, onSair }) {
                 baixandoBackup={baixandoBackup}
                 ultimoBackup={config.ultimoBackup}
                 onReorganizar={() => setReorgAberta(true)}
+                onAjustesAno={() => setAjustesAberto(true)}
               />
             )}
           </>
@@ -8261,6 +8784,7 @@ function App({ usuario, onSair }) {
         contas={contaCorrente.contas || []}
       />
       {reorgAberta && <ReorganizarCategoriasModal previa={previaReorg} onClose={() => setReorgAberta(false)} onAplicar={aplicarReorganizacao} />}
+      {ajustesAberto && previaAjustes && <AjustesAnoModal previa={previaAjustes} orcamentosAtuais={orcamentos} onClose={() => setAjustesAberto(false)} onAplicar={aplicarAjustes} />}
     </div>
   );
 }
@@ -8752,6 +9276,11 @@ const ICONS = {
   }]]
 };
 ICONS.Repeat = ICONS.RefreshCw;
+ICONS.Link = [['path', {
+  d: 'M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71'
+}], ['path', {
+  d: 'M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71'
+}]];
 ICONS.Sun = [['circle', {
   cx: 12,
   cy: 12,
@@ -9444,6 +9973,44 @@ function usePersistentState(chave, inicial) {
   }, [k, valor]);
   return [valor, setValor];
 }
+function useFiltroLembrado(chave, inicial) {
+  const k = `pf:lembrar:${chave}`;
+  const [valor, setValor] = useState(() => {
+    try {
+      const salvo = localStorage.getItem(k);
+      if (salvo != null) return JSON.parse(salvo);
+    } catch (e) {}
+    return typeof inicial === 'function' ? inicial() : inicial;
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(k, JSON.stringify(valor));
+    } catch (e) {}
+  }, [k, valor]);
+  return [valor, setValor];
+}
+const CONTA_CARTAO_CHAVE = 'cartao-credito';
+const ehLancCartao = l => !!l && l.tipo === 'pagar' && (!!l.grupoCartao || /^Cartão - /i.test(l.descricao || ''));
+const contaCartaoDe = contas => (contas || []).find(c => c.tipo === 'cartao') || null;
+const contasBancarias = contas => (contas || []).filter(c => c.tipo !== 'cartao');
+function comContaCartao(l, contaCartao) {
+  if (!contaCartao || !ehLancCartao(l) || l.contaId === contaCartao.id) return l;
+  if (l.contaId) return l;
+  return {
+    ...l,
+    contaId: contaCartao.id
+  };
+}
+function lancamentosRelacionados(t, lancamentos) {
+  if (!t) return [];
+  const desc = String(t.descricao || '').trim().toLowerCase();
+  return lancamentos.filter(l => l.id !== t.id && l.tipo === t.tipo && (t.recorrenciaId && l.recorrenciaId === t.recorrenciaId || !l.grupoCartao && !t.grupoCartao && String(l.descricao || '').trim().toLowerCase() === desc && l.categoria === t.categoria)).sort((a, b) => a.data.localeCompare(b.data));
+}
+function comDiaDoMes(dataStr, dia) {
+  const [a, m] = dataStr.split('-').map(Number);
+  const ultimo = new Date(a, m, 0).getDate();
+  return `${a}-${pad2(m)}-${pad2(Math.min(Number(dia), ultimo))}`;
+}
 function normalizarDescricao(desc) {
   return String(desc || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/parc(ela)?\.?\s*\d+\s*(\/|de)\s*\d+/g, ' ').replace(/\d+\s*\/\s*\d+/g, ' ').replace(/[0-9]/g, ' ').replace(/[^a-z ]/g, ' ').replace(/\s+/g, ' ').trim();
 }
@@ -9924,9 +10491,16 @@ function MonthYearPicker({
 function CategoryMultiSelect({
   categorias,
   selected,
-  onChange
+  onChange,
+  rotulos,
+  icone = 'Filter'
 }) {
   const [open, setOpen] = useState(false);
+  const txt = rotulos || {
+    todas: 'Todas as categorias',
+    um: 'categoria',
+    varios: 'categorias'
+  };
   const ref = useRef(null);
   useEffect(() => {
     function onClick(e) {
@@ -9938,15 +10512,16 @@ function CategoryMultiSelect({
   const toggle = cat => {
     if (selected.includes(cat)) onChange(selected.filter(c => c !== cat));else onChange([...selected, cat]);
   };
-  const label = selected.length === 0 || selected.length === categorias.length ? 'Todas as categorias' : `${selected.length} categoria${selected.length > 1 ? 's' : ''}`;
+  const label = selected.length === 0 || selected.length === categorias.length ? txt.todas : selected.length === 1 && txt.mostrarNome ? selected[0] : `${selected.length} ${selected.length > 1 ? txt.varios : txt.um}`;
+  const ativo = selected.length > 0 && selected.length !== categorias.length;
   return React.createElement("div", {
     className: "relative",
     ref: ref
   }, React.createElement("button", {
     onClick: () => setOpen(o => !o),
-    className: "flex items-center gap-2 text-sm bg-card border border-emerald-200 rounded-xl px-3 py-2 text-slate-600 hover:border-emerald-300 transition"
+    className: `flex items-center gap-2 text-sm bg-card border rounded-xl px-3 py-2 hover:border-emerald-300 transition ${ativo && txt.mostrarNome ? 'border-emerald-500 text-emerald-700 font-medium' : 'border-emerald-200 text-slate-600'}`
   }, React.createElement(Icon, {
-    name: "Filter",
+    name: icone,
     size: 14,
     className: "text-emerald-500"
   }), label, React.createElement(Icon, {
@@ -9958,7 +10533,7 @@ function CategoryMultiSelect({
   }, React.createElement("button", {
     onClick: () => onChange([]),
     className: "w-full text-left text-xs font-medium text-emerald-600 px-2 py-1.5 hover:bg-emerald-50 rounded-lg mb-1"
-  }, "Limpar seleção (todas)"), categorias.map(cat => React.createElement("label", {
+  }, txt.limpar || 'Limpar seleção (todas)'), categorias.map(cat => React.createElement("label", {
     key: cat,
     className: "flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-emerald-50 cursor-pointer text-sm text-slate-700"
   }, React.createElement("input", {
@@ -10005,7 +10580,8 @@ function TransactionModal({
   tipo,
   initial,
   modo,
-  contas = []
+  contas = [],
+  relacionados = []
 }) {
   const blank = {
     descricao: '',
@@ -10016,6 +10592,8 @@ function TransactionModal({
   };
   const editando = modo === 'editar';
   const [form, setForm] = useState(blank);
+  const [aplicarIds, setAplicarIds] = useState([]);
+  const [verRelacionados, setVerRelacionados] = useState(false);
   const [recorrente, setRecorrente] = useState(false);
   const [frequencia, setFrequencia] = useState('mensal');
   const [dataFim, setDataFim] = useState('');
@@ -10051,6 +10629,8 @@ function TransactionModal({
       setRecorrente(false);
       setFrequencia('mensal');
       setDataFim('');
+      setAplicarIds([]);
+      setVerRelacionados(false);
     }
   }, [open, initial, modo]);
   const fimEfetivo = dataFim || (form.data ? addMonthsToDateStr(form.data, 11) : '');
@@ -10076,11 +10656,16 @@ function TransactionModal({
       tipo
     };
     if (!base.contaId) delete base.contaId;
+    const outros = editando ? relacionados.filter(l => aplicarIds.includes(l.id)) : [];
     onSave({
       ...base,
       _desloc: deslocMes
-    }, editando ? [form.data] : datas);
+    }, editando ? [form.data] : datas, outros);
   };
+  const proximos = editando && initial ? relacionados.filter(l => l.data > initial.data) : [];
+  const abertos = relacionados.filter(l => !l.quitado);
+  const marcarIds = lista => setAplicarIds(lista.map(l => l.id));
+  const alternarId = id => setAplicarIds(s => s.includes(id) ? s.filter(x => x !== id) : [...s, id]);
   const titulo = editando ? 'Editar lançamento' : modo === 'duplicar' ? 'Duplicar lançamento' : 'Novo lançamento';
   const inputCls = 'w-full mt-1 border border-slate-200 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-200 focus:border-emerald-300';
   const totalSerie = datas.length * (Number(form.valor) || 0);
@@ -10188,7 +10773,53 @@ function TransactionModal({
     className: "accent-emerald-600 w-4 h-4"
   }), "Já ", tipo === 'pagar' ? 'foi pago' : 'foi recebido', recorrente && React.createElement("span", {
     className: "text-[11px] text-slate-400"
-  }, "(vale para todos)")), !editando && React.createElement("div", {
+  }, "(vale para todos)")), editando && relacionados.length > 0 && React.createElement("div", {
+    className: `rounded-2xl border p-3 transition ${aplicarIds.length ? 'border-emerald-200 bg-emerald-50/50' : 'border-slate-200'}`
+  }, React.createElement("div", {
+    className: "flex items-center justify-between gap-2"
+  }, React.createElement("div", {
+    className: "flex items-center gap-2 text-sm font-medium text-slate-700"
+  }, React.createElement(Icon, {
+    name: "Repeat",
+    size: 15,
+    className: "text-emerald-600"
+  }), "Aplicar também em"), React.createElement("span", {
+    className: "text-[11px] text-slate-500"
+  }, aplicarIds.length, " de ", relacionados.length)), React.createElement("p", {
+    className: "text-[11px] text-slate-400 mt-1"
+  }, "Há ", relacionados.length, " lançamento", relacionados.length !== 1 ? 's' : '', " ", relacionados.length !== 1 ? 'iguais' : 'igual', " a este. O que você mudar aqui (descrição, categoria, valor, dia, mês e conta) vale para os marcados. Pago/não pago não muda."), React.createElement("div", {
+    className: "flex flex-wrap gap-1.5 mt-2"
+  }, [['Só este', []], [`Próximos (${proximos.length})`, proximos], [`Em aberto (${abertos.length})`, abertos], [`Todos (${relacionados.length})`, relacionados]].map(([rot, lista]) => {
+    const ativo = lista.length === aplicarIds.length && lista.every(l => aplicarIds.includes(l.id));
+    return React.createElement("button", {
+      key: rot,
+      onClick: () => marcarIds(lista),
+      className: `text-[11px] px-2 py-1 rounded-md border ${ativo ? 'bg-emerald-600 border-emerald-600 text-onac' : 'bg-card border-slate-200 text-slate-600 hover:border-emerald-300'}`
+    }, rot);
+  }), React.createElement("button", {
+    onClick: () => setVerRelacionados(v => !v),
+    className: "text-[11px] px-2 py-1 rounded-md text-emerald-700 hover:underline"
+  }, verRelacionados ? 'Esconder lista' : 'Escolher um a um')), verRelacionados && React.createElement("div", {
+    className: "mt-2 max-h-48 overflow-y-auto pf-scroll border border-slate-100 rounded-xl bg-card divide-y divide-slate-50"
+  }, relacionados.map(l => React.createElement("label", {
+    key: l.id,
+    className: "flex items-center gap-2 px-2.5 py-1.5 text-xs cursor-pointer hover:bg-emerald-50/50"
+  }, React.createElement("input", {
+    type: "checkbox",
+    checked: aplicarIds.includes(l.id),
+    onChange: () => alternarId(l.id),
+    className: "accent-emerald-600 w-3.5 h-3.5"
+  }), React.createElement("span", {
+    className: "pf-num text-slate-500 w-[68px] shrink-0"
+  }, formatDateBR(l.data)), React.createElement("span", {
+    className: "truncate flex-1 text-slate-600"
+  }, l.descricao, l.categoria !== form.categoria ? React.createElement("span", {
+    className: "text-slate-400"
+  }, " · ", l.categoria) : null), l.quitado && React.createElement("span", {
+    className: "text-[10px] text-emerald-600 shrink-0"
+  }, tipo === 'pagar' ? 'pago' : 'recebido'), React.createElement("span", {
+    className: "pf-num text-slate-700 shrink-0"
+  }, formatBRL(l.valor)))))), !editando && React.createElement("div", {
     className: `rounded-2xl border p-3 transition ${recorrente ? 'border-emerald-200 bg-emerald-50/50' : 'border-slate-200'}`
   }, React.createElement("div", {
     className: "flex items-center justify-between gap-2"
@@ -10256,7 +10887,7 @@ function TransactionModal({
     onClick: submit,
     disabled: !valid,
     className: "w-full mt-5 bg-emerald-600 disabled:bg-slate-200 disabled:text-slate-400 text-onac rounded-xl py-3 text-sm font-medium hover:bg-emerald-700 transition"
-  }, editando ? 'Salvar' : datas.length > 1 ? `Criar ${datas.length} lançamentos` : 'Salvar')));
+  }, editando ? aplicarIds.length ? `Salvar este e mais ${aplicarIds.length}` : 'Salvar' : datas.length > 1 ? `Criar ${datas.length} lançamentos` : 'Salvar')));
 }
 function PopoverFixo({
   anchorRef,
@@ -10403,7 +11034,9 @@ function itensDoGrupoCartao(t, cartaoTransacoes) {
     }
   }
   if (!mk) return null;
-  return (cartaoTransacoes || []).filter(c => (c.mesFatura || c.data.slice(0, 7)) === mk && c.categoria === categoria).sort((a, b) => a.data.localeCompare(b.data));
+  const itens = (cartaoTransacoes || []).filter(c => (c.mesFatura || c.data.slice(0, 7)) === mk && c.categoria === categoria).sort((a, b) => a.data.localeCompare(b.data));
+  if (!t.grupoCartao && !itens.length) return null;
+  return itens;
 }
 function GrupoCartaoInfo({
   itens,
@@ -10932,7 +11565,7 @@ function ContasTable({
   const [filtroQuitadoCol, setFiltroQuitadoCol] = usePersistentState(`${p}:fQuitado`, []);
   const [valorMin, setValorMin] = usePersistentState(`${p}:vMin`, '');
   const [valorMax, setValorMax] = usePersistentState(`${p}:vMax`, '');
-  const [filtroContaCol, setFiltroContaCol] = usePersistentState(`${p}:fConta`, []);
+  const [filtroContaCol, setFiltroContaCol] = useFiltroLembrado(`${p}:fConta`, []);
   const [selecionados, setSelecionados] = useState([]);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState(null);
@@ -11021,11 +11654,10 @@ function ContasTable({
   const todosSelecionados = filtrados.length > 0 && selVisiveis.length === filtrados.length;
   const toggleSel = id => setSelecionados(s => s.includes(id) ? s.filter(x => x !== id) : [...s, id]);
   const toggleTodos = () => setSelecionados(todosSelecionados ? [] : filtrados.map(t => t.id));
-  const filtrosColunaAtivos = filtroStatusCol.length + filtroQuitadoCol.length + filtroContaCol.length + (valorMin !== '' ? 1 : 0) + (valorMax !== '' ? 1 : 0);
+  const filtrosColunaAtivos = filtroStatusCol.length + filtroQuitadoCol.length + (valorMin !== '' ? 1 : 0) + (valorMax !== '' ? 1 : 0);
   const limparFiltrosColuna = () => {
     setFiltroStatusCol([]);
     setFiltroQuitadoCol([]);
-    setFiltroContaCol([]);
     setValorMin('');
     setValorMax('');
   };
@@ -11044,7 +11676,7 @@ function ContasTable({
     setModoModal('duplicar');
     setModalOpen(true);
   };
-  const handleSave = (dados, datas) => {
+  const handleSave = (dados, datas, outros = []) => {
     const {
       _desloc,
       ...data
@@ -11056,7 +11688,36 @@ function ContasTable({
         ...data
       });
       if (!data.contaId) delete editado.contaId;
-      onEdit(editado);
+      if (!outros.length) {
+        onEdit(editado);
+        setModalOpen(false);
+        return;
+      }
+      const deslocDe = l => l.mesRef ? Number(l.mesRef.slice(0, 4)) * 12 + Number(l.mesRef.slice(5, 7)) - (Number(l.data.slice(0, 4)) * 12 + Number(l.data.slice(5, 7))) : 0;
+      const mudou = {
+        descricao: editado.descricao !== editing.descricao,
+        categoria: editado.categoria !== editing.categoria,
+        valor: Number(editado.valor) !== Number(editing.valor),
+        conta: (editado.contaId || '') !== (editing.contaId || ''),
+        dia: editado.data.slice(8, 10) !== editing.data.slice(8, 10),
+        desloc: (_desloc || 0) !== deslocDe(editing)
+      };
+      const demais = outros.map(l => {
+        const desl = mudou.desloc ? _desloc || 0 : deslocDe(l);
+        let n = {
+          ...l
+        };
+        if (mudou.descricao) n.descricao = editado.descricao;
+        if (mudou.categoria) n.categoria = editado.categoria;
+        if (mudou.valor) n.valor = editado.valor;
+        if (mudou.conta) {
+          if (editado.contaId) n.contaId = editado.contaId;else delete n.contaId;
+        }
+        if (mudou.dia) n.data = comDiaDoMes(l.data, editado.data.slice(8, 10));
+        n = comMesRef(n, somarMeses(n.data.slice(0, 7), desl));
+        return n;
+      });
+      onEditMany([editado, ...demais]);
     } else if (datas.length > 1) {
       const recorrenciaId = uid();
       onAdd(datas.map(d => ajustar({
@@ -11082,6 +11743,12 @@ function ContasTable({
   };
   const nomeConta = id => (contas.find(c => c.id === id) || {}).nome || '';
   const mostrarConta = contas.length > 0 || doTipo.some(t => t.contaId);
+  const nomesContas = [...contas.map(c => c.nome), 'Sem conta'];
+  useEffect(() => {
+    if (contas.length && filtroContaCol.length && filtroContaCol.some(n => !nomesContas.includes(n))) setFiltroContaCol(filtroContaCol.filter(n => nomesContas.includes(n)));
+  }, [contas]);
+  const relacionadosEdit = useMemo(() => modalOpen && modoModal === 'editar' && editing ? lancamentosRelacionados(editing, lancamentos) : [], [modalOpen, modoModal, editing, lancamentos]);
+  const relacionadosExcluir = useMemo(() => confirmar && confirmar.itens.length === 1 ? lancamentosRelacionados(confirmar.itens[0], lancamentos) : [], [confirmar, lancamentos]);
   return React.createElement("div", {
     className: "pb-24"
   }, React.createElement("div", {
@@ -11123,6 +11790,18 @@ function ContasTable({
     categorias: categorias,
     selected: categoriasSel,
     onChange: setCategoriasSel
+  }), mostrarConta && React.createElement(CategoryMultiSelect, {
+    categorias: nomesContas,
+    selected: filtroContaCol,
+    onChange: setFiltroContaCol,
+    icone: "Landmark",
+    rotulos: {
+      todas: 'Todas as contas',
+      um: 'conta',
+      varios: 'contas',
+      mostrarNome: true,
+      limpar: 'Mostrar todas as contas'
+    }
   }), gerenciarCategorias && React.createElement("button", {
     onClick: () => setCategoriasOpen(true),
     title: "Cadastrar, editar ou excluir categorias",
@@ -11263,7 +11942,7 @@ function ContasTable({
     label: "Conta",
     coluna: "conta",
     tipoDado: "texto",
-    valores: [...contas.map(c => c.nome), 'Sem conta'],
+    valores: nomesContas,
     selecionados: filtroContaCol,
     onFiltrar: setFiltroContaCol,
     className: "hidden md:table-cell"
@@ -11433,8 +12112,18 @@ function ContasTable({
       setMassaOpen(false);
       setSelecionados([]);
     }
+  }), confirmar && confirmar.itens.length === 1 && relacionadosExcluir.length > 0 && React.createElement(ExcluirComParcelasModal, {
+    item: confirmar.itens[0],
+    relacionados: relacionadosExcluir,
+    tipo: tipo,
+    onClose: () => setConfirmar(null),
+    onConfirm: ids => {
+      if (ids.length === 1) onDelete(lancamentos.find(x => x.id === ids[0]));else onDeleteMany(ids);
+      setSelecionados(s => s.filter(id => !ids.includes(id)));
+      setConfirmar(null);
+    }
   }), React.createElement(ConfirmModal, {
-    open: !!confirmar,
+    open: !!confirmar && !(confirmar.itens.length === 1 && relacionadosExcluir.length > 0),
     titulo: confirmar && confirmar.itens.length > 1 ? `Excluir ${confirmar.itens.length} lançamentos?` : 'Excluir lançamento?',
     texto: confirmar ? confirmar.itens.length > 1 ? `Total de ${formatBRL(confirmar.itens.reduce((s, x) => s + x.valor, 0))}. Essa ação não pode ser desfeita.` : `“${confirmar.itens[0].descricao}” de ${formatDateBR(confirmar.itens[0].data)} (${formatBRL(confirmar.itens[0].valor)}). Essa ação não pode ser desfeita.` : '',
     confirmar: confirmar && confirmar.itens.length > 1 ? `Excluir ${confirmar.itens.length}` : 'Excluir',
@@ -11453,8 +12142,97 @@ function ContasTable({
     tipo: tipo,
     initial: editing,
     modo: modoModal,
-    contas: contas
+    contas: contas,
+    relacionados: relacionadosEdit
   }));
+}
+function ExcluirComParcelasModal({
+  item,
+  relacionados,
+  tipo,
+  onClose,
+  onConfirm
+}) {
+  const [ids, setIds] = useState([item.id]);
+  const todos = [item, ...relacionados].sort((a, b) => a.data.localeCompare(b.data));
+  const proximos = todos.filter(l => l.data >= item.data);
+  const abertos = todos.filter(l => !l.quitado);
+  const marcados = todos.filter(l => ids.includes(l.id));
+  const comExtrato = marcados.filter(l => l.extratoId).length;
+  useEffect(() => {
+    const tecla = e => {
+      if (e.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', tecla);
+    return () => document.removeEventListener('keydown', tecla);
+  }, [onClose]);
+  const alternar = id => setIds(s => s.includes(id) ? s.filter(x => x !== id) : [...s, id]);
+  const atalhos = [['Só este', [item]], [`Este e os próximos (${proximos.length})`, proximos], [`Em aberto (${abertos.length})`, abertos], [`Todos (${todos.length})`, todos]];
+  return React.createElement("div", {
+    className: "fixed inset-0 z-40 flex items-end sm:items-center justify-center bg-[#0b1220]/50 backdrop-blur-sm p-0 sm:p-4",
+    onMouseDown: onClose
+  }, React.createElement("div", {
+    className: "bg-card rounded-t-3xl sm:rounded-2xl w-full sm:max-w-md max-h-[90vh] flex flex-col pf-fade",
+    onMouseDown: e => e.stopPropagation()
+  }, React.createElement("div", {
+    className: "p-5 pb-3"
+  }, React.createElement("div", {
+    className: "flex items-start justify-between gap-3"
+  }, React.createElement("div", null, React.createElement("h3", {
+    className: "text-base font-semibold text-slate-800"
+  }, "Excluir lançamento"), React.createElement("p", {
+    className: "text-xs text-slate-500 mt-1"
+  }, "“", item.descricao, "” se repete em ", todos.length, " lançamentos. Marque quais parcelas excluir.")), React.createElement("button", {
+    onClick: onClose,
+    className: "w-8 h-8 flex items-center justify-center rounded-full hover:bg-slate-100 text-slate-400 shrink-0"
+  }, React.createElement(Icon, {
+    name: "X",
+    size: 18
+  }))), React.createElement("div", {
+    className: "flex flex-wrap gap-1.5 mt-3"
+  }, atalhos.map(([rot, lista]) => {
+    const ativo = lista.length === ids.length && lista.every(l => ids.includes(l.id));
+    return React.createElement("button", {
+      key: rot,
+      onClick: () => setIds(lista.map(l => l.id)),
+      className: `text-[11px] px-2 py-1 rounded-md border ${ativo ? 'bg-rose-600 border-rose-600 text-white' : 'bg-card border-slate-200 text-slate-600 hover:border-rose-300'}`
+    }, rot);
+  }))), React.createElement("div", {
+    className: "overflow-y-auto pf-scroll px-5 flex-1"
+  }, React.createElement("div", {
+    className: "border border-slate-100 rounded-xl divide-y divide-slate-50"
+  }, todos.map(l => React.createElement("label", {
+    key: l.id,
+    className: `flex items-center gap-2 px-3 py-2 text-xs cursor-pointer ${ids.includes(l.id) ? 'bg-rose-50/60' : 'hover:bg-slate-50'}`
+  }, React.createElement("input", {
+    type: "checkbox",
+    checked: ids.includes(l.id),
+    onChange: () => alternar(l.id),
+    className: "accent-rose-600 w-4 h-4"
+  }), React.createElement("span", {
+    className: "pf-num text-slate-500 w-[70px] shrink-0"
+  }, formatDateBR(l.data)), React.createElement("span", {
+    className: "truncate flex-1 text-slate-700"
+  }, l.descricao, l.id === item.id ? React.createElement("span", {
+    className: "text-slate-400"
+  }, " (este)") : null), l.quitado && React.createElement("span", {
+    className: "text-[10px] text-emerald-600 shrink-0"
+  }, tipo === 'pagar' ? 'pago' : 'recebido'), React.createElement("span", {
+    className: "pf-num text-slate-700 shrink-0"
+  }, formatBRL(l.valor)))))), React.createElement("div", {
+    className: "p-5 pt-3"
+  }, comExtrato > 0 && React.createElement("p", {
+    className: "text-[11px] text-amber-700 bg-amber-50 rounded-lg px-2.5 py-1.5 mb-2"
+  }, comExtrato, " dos marcados já ", comExtrato > 1 ? 'estão conciliados' : 'está conciliado', " com o extrato do banco."), React.createElement("div", {
+    className: "flex gap-2"
+  }, React.createElement("button", {
+    onClick: onClose,
+    className: "flex-1 border border-slate-200 rounded-xl py-2.5 text-sm text-slate-600"
+  }, "Cancelar"), React.createElement("button", {
+    onClick: () => onConfirm(ids),
+    disabled: !ids.length,
+    className: "flex-1 bg-rose-600 disabled:bg-slate-200 text-white rounded-xl py-2.5 text-sm font-medium"
+  }, "Excluir ", ids.length, " · ", formatBRL(marcados.reduce((s, l) => s + l.valor, 0)))))));
 }
 function Sparkline({
   valores,
@@ -16060,14 +16838,79 @@ function finOrdenar(lista) {
 }
 function finHistorico(lancamentos, cfg) {
   const tr = finNum(cfg.trMensal) / 100;
+  const i = Math.pow(1 + finNum(cfg.taxaAnual) / 100, 1 / 12) - 1;
   let saldo = finNum(cfg.valorFinanciado);
-  return finOrdenar(lancamentos).map(r => {
+  return finOrdenar(lancamentos).map(r0 => {
+    let r = r0;
+    if (r.auto && r.t === 'parcela' && r.amort == null) {
+      const s = saldo * (1 + tr);
+      const juros = finR2(s * i);
+      const mip = finR2(s * finNum(cfg.mipTaxa));
+      const dfi = finNum(cfg.dfi);
+      const tar = finNum(cfg.tarifa);
+      r = {
+        ...r,
+        juros,
+        mip,
+        dfi,
+        tar,
+        amort: finR2(finNum(r.pago) - juros - mip - dfi - tar)
+      };
+    }
     if (r.saldo !== undefined && r.saldo !== null && r.saldo !== '') saldo = finNum(r.saldo);else if (r.t === 'parcela') saldo = saldo * (1 + tr) - finNum(r.amort);else saldo = saldo - finNum(r.amort);
     return {
       ...r,
       saldoCalc: Math.max(saldo, 0)
     };
   });
+}
+const FIN_RE_PARCELA = /casa|im[oó]vel|santander|habita/i;
+function finTipoDoLancamento(l) {
+  if (!l || l.tipo !== 'pagar') return null;
+  if (l.categoria === 'Abatimento Casa') return 'extra';
+  if (l.categoria === 'Financiamentos' && FIN_RE_PARCELA.test(l.descricao || '') && !/cons[oó]rcio/i.test(l.descricao || '')) return 'parcela';
+  return null;
+}
+const FIN_AUTO_DESDE = '2026-09-12';
+function finAutoDosLancamentos(lancsPrincipais, manuais) {
+  const ultimo = FIN_AUTO_DESDE;
+  const mesesManuais = new Set(manuais.map(r => `${r.t}|${finChaveData(r).slice(0, 7)}`));
+  const ligados = new Set(manuais.map(r => r.lancId).filter(Boolean));
+  const autos = (lancsPrincipais || []).filter(l => l.quitado && finTipoDoLancamento(l)).map(l => ({
+    l,
+    t: finTipoDoLancamento(l),
+    pag: l.pagoEm || l.data
+  })).filter(x => x.pag > ultimo && !ligados.has(x.l.id) && !mesesManuais.has(`${x.t}|${x.pag.slice(0, 7)}`)).map(({
+    l,
+    t,
+    pag
+  }) => {
+    const base = {
+      id: `auto:${l.id}`,
+      auto: true,
+      lancId: l.id,
+      t,
+      pag,
+      pago: finNum(l.valor),
+      obs: `Lançado em A Pagar: ${l.descricao}`
+    };
+    return t === 'extra' ? {
+      ...base,
+      venc: pag,
+      amort: finNum(l.valor)
+    } : {
+      ...base,
+      venc: `${pag.slice(0, 7)}-10`
+    };
+  });
+  let n = 0;
+  finOrdenar([...manuais.filter(r => r.t === 'parcela'), ...autos.filter(r => r.t === 'parcela')]).forEach(r => {
+    if (r.auto) {
+      n += 1;
+      r.n = n;
+    } else n = finNum(r.n) || n + 1;
+  });
+  return autos;
 }
 function finProjetar({
   saldo,
@@ -16130,12 +16973,13 @@ function finProjetar({
     encargos: total - juros - principal
   };
 }
-function finCalcular(dados, extraSimulado) {
+function finCalcular(dados, extraSimulado, lancsPrincipais = []) {
   const cfg = {
     ...FIN_CONFIG_PADRAO,
     ...(dados.config || {})
   };
-  const hist = finHistorico(dados.lancamentos || [], cfg);
+  const manuais = dados.lancamentos || [];
+  const hist = finHistorico([...manuais, ...finAutoDosLancamentos(lancsPrincipais, manuais)], cfg);
   const parcelas = hist.filter(r => r.t === 'parcela');
   const ultimaParcela = parcelas[parcelas.length - 1];
   const saldoAtual = hist.length ? hist[hist.length - 1].saldoCalc : finNum(cfg.valorFinanciado);
@@ -16772,7 +17616,8 @@ function FinConfigModal({
 }
 function FinanciamentoTab({
   dados,
-  onSave
+  onSave,
+  lancamentos = []
 }) {
   const [extraSim, setExtraSim] = useState(null);
   const [filtro, setFiltro] = usePersistentState('fin:filtro', 'pagos');
@@ -16781,7 +17626,7 @@ function FinanciamentoTab({
   const [linhaOpen, setLinhaOpen] = useState(false);
   const [editando, setEditando] = useState(null);
   const [cfgOpen, setCfgOpen] = useState(false);
-  const calc = useMemo(() => finCalcular(dados, extraSim), [dados, extraSim]);
+  const calc = useMemo(() => finCalcular(dados, extraSim, lancamentos), [dados, extraSim, lancamentos]);
   const {
     cfg,
     hist,
@@ -17228,7 +18073,13 @@ function FinanciamentoTab({
       className: "px-2 py-1.5 text-right"
     }, v(r.saldoCalc)), React.createElement("td", {
       className: "px-1 py-1 whitespace-nowrap"
-    }, !proj && React.createElement("div", {
+    }, !proj && r.auto && React.createElement("span", {
+      title: "Veio de A Pagar. Para mudar, edite o lançamento lá.",
+      className: "inline-flex items-center gap-1 text-[10px] text-sky-700 bg-sky-50 border border-sky-100 rounded px-1.5 py-0.5"
+    }, React.createElement(Icon, {
+      name: "Link",
+      size: 10
+    }), " A Pagar"), !proj && !r.auto && React.createElement("div", {
       className: "flex gap-0.5 justify-end"
     }, React.createElement("button", {
       onClick: () => {
@@ -17263,7 +18114,7 @@ function FinanciamentoTab({
     colSpan: 2
   }))))), React.createElement("p", {
     className: "text-[10px] text-slate-400 mt-2"
-  }, "* passe o mouse no histórico para ver a observação. Histórico importado do extrato Santander de 13/10/2026; a linha repetida da parcela 25 (11/12/2025) não foi incluída.")), React.createElement(FinRegistrarMesModal, {
+  }, "* passe o mouse no histórico para ver a observação. Histórico importado do extrato Santander de 13/10/2026; a linha repetida da parcela 25 (11/12/2025) não foi incluída. A partir de out/2026, a parcela da casa (categoria Financiamentos) e o Abatimento Casa marcados como pagos em A Pagar entram aqui sozinhos (marcados “A Pagar”); juros e seguros dessas parcelas são estimados pela taxa do contrato.")), React.createElement(FinRegistrarMesModal, {
     open: mesOpen,
     onClose: () => setMesOpen(false),
     onSave: addVarios,
@@ -17388,7 +18239,8 @@ function ConfiguracoesTab({
   onBaixarBackup,
   baixandoBackup,
   ultimoBackup,
-  onReorganizar
+  onReorganizar,
+  onAjustesAno
 }) {
   const aviso = aparencia.aviso || {
     ativo: true,
@@ -17785,7 +18637,10 @@ function ConfiguracoesTab({
   }), onReorganizar && React.createElement("button", {
     onClick: onReorganizar,
     className: "mt-3 text-xs font-medium text-emerald-700 hover:underline"
-  }, "Reorganizar categorias de despesa (Moradia, Saúde, Internet…)")), React.createElement(Card, {
+  }, "Reorganizar categorias de despesa (Moradia, Saúde, Internet…)"), onAjustesAno && React.createElement("button", {
+    onClick: onAjustesAno,
+    className: "mt-3 ml-4 text-xs font-medium text-emerald-700 hover:underline"
+  }, "Ajustes de ", AJUSTES_ANO, ": cartão, projeções e orçamento")), React.createElement(Card, {
     className: "p-5"
   }, React.createElement(SectionTitle, {
     icon: "Sparkles",
@@ -18036,6 +18891,275 @@ function ReorganizarCategoriasModal({
     onClick: () => onAplicar(marcadas),
     className: "flex-1 bg-emerald-600 text-onac rounded-xl py-2.5 text-sm font-medium"
   }, "Aplicar (", marcadas.reduce((s, p) => s + qtd(p), 0), " itens)"))));
+}
+const AJUSTES_VERSAO = 'ajustes-2027-01';
+const AJUSTES_ANO = '2027';
+const AJUSTES_MESES = Array.from({
+  length: 12
+}, (_, i) => `${AJUSTES_ANO}-${pad2(i + 1)}`);
+const AJUSTES_RECEITA_YCARO = 10000;
+const AJUSTES_EXCECOES = /beb[eê] reborn/i;
+const AJUSTES_CATEGORIA = [{
+  re: /^cart[aã]o - combust/i,
+  categoria: 'Combustível'
+}];
+function previaAjustes2027(lancamentos, contas, grupos) {
+  const contaCartao = contaCartaoDe(contas);
+  const no2027 = l => mesDe(l).slice(0, 4) >= AJUSTES_ANO;
+  const series = {};
+  lancamentos.filter(l => l.tipo === 'pagar' && l.recorrenciaId && no2027(l)).forEach(l => {
+    (series[l.recorrenciaId] = series[l.recorrenciaId] || []).push(l);
+  });
+  const projecoes = [];
+  const mudancas = new Map();
+  Object.values(series).forEach(lista => {
+    lista.sort((a, b) => a.data.localeCompare(b.data));
+    const ref = lista.find(l => mesDe(l) === AJUSTES_MESES[0]) || lista[0];
+    if (AJUSTES_EXCECOES.test(ref.descricao || '')) return;
+    const corrCat = AJUSTES_CATEGORIA.find(c => c.re.test(ref.descricao || ''));
+    const alvo = {
+      descricao: ref.descricao,
+      categoria: corrCat ? corrCat.categoria : ref.categoria,
+      valor: ref.valor,
+      dia: ref.data.slice(8, 10)
+    };
+    const linhas = [];
+    lista.forEach(l => {
+      if (l.quitado) return;
+      const campos = {};
+      if (l.descricao !== alvo.descricao) campos.descricao = alvo.descricao;
+      if (l.categoria !== alvo.categoria) campos.categoria = alvo.categoria;
+      if (Math.abs(l.valor - alvo.valor) >= 0.005) campos.valor = alvo.valor;
+      if (l.data.slice(8, 10) !== alvo.dia) campos.data = comDiaDoMes(l.data, alvo.dia);
+      if (Object.keys(campos).length) {
+        linhas.push({
+          l,
+          campos
+        });
+        mudancas.set(l.id, campos);
+      }
+    });
+    if (linhas.length) projecoes.push({
+      chave: ref.recorrenciaId,
+      ref,
+      alvo,
+      linhas
+    });
+  });
+  projecoes.sort((a, b) => a.alvo.descricao.localeCompare(b.alvo.descricao, 'pt-BR'));
+  const aplicarMudanca = l => {
+    const c = mudancas.get(l.id);
+    if (!c) return l;
+    const n = {
+      ...l,
+      ...c
+    };
+    if (c.data && l.mesRef) {
+      const desl = Number(l.mesRef.slice(0, 4)) * 12 + Number(l.mesRef.slice(5, 7)) - (Number(l.data.slice(0, 4)) * 12 + Number(l.data.slice(5, 7)));
+      return comMesRef(n, somarMeses(n.data.slice(0, 7), desl));
+    }
+    return n;
+  };
+  const depois = lancamentos.map(aplicarMudanca);
+  const cartao = depois.filter(l => ehLancCartao(l) && (!contaCartao || l.contaId !== contaCartao.id));
+  const fora = cat => (grupos[cat] || '') === 'fora';
+  const pagar27 = depois.filter(l => l.tipo === 'pagar' && no2027(l) && !fora(l.categoria));
+  const jan = pagar27.filter(l => mesDe(l) === AJUSTES_MESES[0]);
+  const serieJan = new Set(jan.map(l => l.recorrenciaId).filter(Boolean));
+  const ultimoMes = {};
+  pagar27.forEach(l => {
+    if (l.recorrenciaId) ultimoMes[l.recorrenciaId] = [ultimoMes[l.recorrenciaId] || '', mesDe(l)].sort().pop();
+  });
+  const orcamento = {};
+  const somar = (cat, mk, v) => {
+    orcamento[cat] = orcamento[cat] || {};
+    orcamento[cat][mk] = Math.round(((orcamento[cat][mk] || 0) + v) * 100) / 100;
+  };
+  AJUSTES_MESES.forEach(mk => {
+    jan.forEach(l => {
+      if (!l.recorrenciaId || ultimoMes[l.recorrenciaId] >= mk) somar(l.categoria, mk, l.valor);
+    });
+    pagar27.filter(l => mesDe(l) === mk && l.recorrenciaId && !serieJan.has(l.recorrenciaId)).forEach(l => somar(l.categoria, mk, l.valor));
+  });
+  const receitaDay = {};
+  AJUSTES_MESES.forEach(mk => {
+    receitaDay[mk] = Math.round(depois.filter(l => l.tipo === 'receber' && l.categoria === 'Receitas Day' && mesDe(l) === mk).reduce((s, l) => s + l.valor, 0) * 100) / 100;
+  });
+  orcamento['Receitas Day'] = receitaDay;
+  orcamento['Receitas Ycaro'] = Object.fromEntries(AJUSTES_MESES.map(mk => [mk, AJUSTES_RECEITA_YCARO]));
+  return {
+    criarConta: !contaCartao,
+    cartao,
+    projecoes,
+    mudancas,
+    orcamento,
+    aplicarMudanca
+  };
+}
+function AjustesAnoModal({
+  previa,
+  orcamentosAtuais,
+  onClose,
+  onAplicar
+}) {
+  const [blocos, setBlocos] = useState({
+    cartao: true,
+    projecoes: true,
+    orcamento: true
+  });
+  const [abertos, setAbertos] = useState({});
+  const alternar = k => setBlocos(b => ({
+    ...b,
+    [k]: !b[k]
+  }));
+  const abrir = k => setAbertos(a => ({
+    ...a,
+    [k]: !a[k]
+  }));
+  const qtdProj = previa.projecoes.reduce((s, p) => s + p.linhas.length, 0);
+  const rotCampo = {
+    descricao: 'descrição',
+    categoria: 'categoria',
+    valor: 'valor',
+    data: 'dia'
+  };
+  const catsOrc = Object.keys(previa.orcamento).sort((a, b) => {
+    const r = c => /^Receitas/.test(c) ? 0 : 1;
+    return r(a) - r(b) || a.localeCompare(b, 'pt-BR');
+  });
+  const mesesCurtos = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+  const totalDespesas = mk => catsOrc.filter(c => !/^Receitas/.test(c)).reduce((s, c) => s + (previa.orcamento[c][mk] || 0), 0);
+  const Bloco = ({
+    id,
+    titulo,
+    texto,
+    children,
+    vazio
+  }) => React.createElement("div", {
+    className: `border rounded-2xl ${blocos[id] && !vazio ? 'border-emerald-200 bg-emerald-50/30' : 'border-slate-200'}`
+  }, React.createElement("div", {
+    className: "flex items-start gap-3 p-3"
+  }, React.createElement("input", {
+    type: "checkbox",
+    disabled: vazio,
+    checked: blocos[id] && !vazio,
+    onChange: () => alternar(id),
+    className: "accent-emerald-600 w-4 h-4 mt-0.5"
+  }), React.createElement("div", {
+    className: "flex-1 min-w-0"
+  }, React.createElement("div", {
+    className: "text-sm font-semibold text-slate-800"
+  }, titulo), React.createElement("div", {
+    className: "text-xs text-slate-500 mt-0.5"
+  }, texto), !vazio && React.createElement("button", {
+    onClick: () => abrir(id),
+    className: "text-[11px] font-medium text-emerald-700 mt-1 hover:underline"
+  }, abertos[id] ? 'Esconder detalhes' : 'Ver detalhes'))), abertos[id] && !vazio && React.createElement("div", {
+    className: "px-3 pb-3"
+  }, children));
+  return React.createElement("div", {
+    className: "fixed inset-0 z-40 flex items-end sm:items-center justify-center bg-[#0b1220]/50 backdrop-blur-sm p-0 sm:p-4"
+  }, React.createElement("div", {
+    className: "bg-card rounded-t-3xl sm:rounded-2xl w-full sm:max-w-3xl max-h-[92vh] flex flex-col pf-fade"
+  }, React.createElement("div", {
+    className: "p-5 pb-3 border-b border-slate-100 flex items-start justify-between gap-3"
+  }, React.createElement("div", null, React.createElement("h3", {
+    className: "text-base font-semibold text-slate-800"
+  }, "Ajustes de ", AJUSTES_ANO), React.createElement("p", {
+    className: "text-xs text-slate-500 mt-1"
+  }, "Confira cada parte. Nada muda até você tocar em Aplicar; desmarque o que não quiser.")), React.createElement("button", {
+    onClick: onClose,
+    className: "w-8 h-8 flex items-center justify-center rounded-full hover:bg-slate-100 text-slate-400 shrink-0"
+  }, React.createElement(Icon, {
+    name: "X",
+    size: 18
+  }))), React.createElement("div", {
+    className: "overflow-y-auto pf-scroll px-5 py-4 space-y-3 flex-1"
+  }, React.createElement(Bloco, {
+    id: "cartao",
+    titulo: "Conta Cartão de Crédito",
+    vazio: !previa.criarConta && previa.cartao.length === 0,
+    texto: `${previa.criarConta ? 'Cria a conta “Cartão de Crédito” e coloca nela ' : 'Coloca na conta Cartão de Crédito '}${previa.cartao.length} despesa${previa.cartao.length !== 1 ? 's' : ''} lançada${previa.cartao.length !== 1 ? 's' : ''} como “Cartão - …”. Daqui em diante, toda despesa “Cartão - …” já entra nessa conta. Ela não aparece nos saldos bancários nem na conciliação.`
+  }, React.createElement("div", {
+    className: "max-h-48 overflow-y-auto pf-scroll border border-slate-100 rounded-xl bg-card divide-y divide-slate-50 text-xs"
+  }, previa.cartao.map(l => React.createElement("div", {
+    key: l.id,
+    className: "flex items-center gap-2 px-2.5 py-1.5"
+  }, React.createElement("span", {
+    className: "pf-num text-slate-500 w-[68px] shrink-0"
+  }, formatDateBR(l.data)), React.createElement("span", {
+    className: "truncate flex-1 text-slate-700"
+  }, l.descricao), React.createElement("span", {
+    className: "pf-num text-slate-600 shrink-0"
+  }, formatBRL(l.valor)))))), React.createElement(Bloco, {
+    id: "projecoes",
+    titulo: `Projeções de ${AJUSTES_ANO} iguais a janeiro`,
+    vazio: qtdProj === 0,
+    texto: qtdProj ? `${qtdProj} lançamento${qtdProj !== 1 ? 's' : ''} em aberto de ${previa.projecoes.length} despesa${previa.projecoes.length !== 1 ? 's' : ''} que se repete${previa.projecoes.length !== 1 ? 'm' : ''} ficam com a descrição, categoria, valor e dia de janeiro. “Cartão - Combustível” passa para a categoria Combustível. Bebe Reborn continua terminando em maio. Receitas não mudam.` : 'Todas as despesas projetadas já estão iguais a janeiro.'
+  }, React.createElement("div", {
+    className: "space-y-2"
+  }, previa.projecoes.map(p => React.createElement("div", {
+    key: p.chave,
+    className: "border border-slate-100 rounded-xl bg-card px-3 py-2 text-xs"
+  }, React.createElement("div", {
+    className: "flex items-center justify-between gap-2"
+  }, React.createElement("span", {
+    className: "font-medium text-slate-700 truncate"
+  }, p.alvo.descricao), React.createElement("span", {
+    className: "text-slate-500 shrink-0"
+  }, p.alvo.categoria, " · ", formatBRL(p.alvo.valor), " · dia ", p.alvo.dia)), React.createElement("div", {
+    className: "text-slate-500 mt-1"
+  }, p.linhas.length, " ", p.linhas.length !== 1 ? 'meses' : 'mês', ": ", [...new Set(p.linhas.flatMap(x => Object.keys(x.campos)))].map(c => {
+    const antes = [...new Set(p.linhas.filter(x => x.campos[c] != null).map(x => c === 'valor' ? formatBRL(x.l.valor) : c === 'data' ? `dia ${x.l.data.slice(8, 10)}` : x.l[c]))];
+    return `${rotCampo[c]} (hoje ${antes.join(', ')})`;
+  }).join(' · ')))))), React.createElement(Bloco, {
+    id: "orcamento",
+    titulo: `Orçamento ${AJUSTES_ANO} mês a mês`,
+    vazio: false,
+    texto: `Despesas: as contas a pagar de janeiro viram a meta de todos os meses (a Escola Loly entra de fevereiro em diante e Bebe Reborn sai depois de maio). Receitas Day: o que está lançado em cada mês. Receitas Ycaro: ${formatBRL(AJUSTES_RECEITA_YCARO)} por mês, só no orçamento. Outras categorias com orçamento já preenchido ficam como estão.`
+  }, React.createElement("div", {
+    className: "overflow-x-auto pf-scroll border border-slate-100 rounded-xl bg-card"
+  }, React.createElement("table", {
+    className: "text-[11px] min-w-[860px] w-full"
+  }, React.createElement("thead", null, React.createElement("tr", {
+    className: "text-slate-400 border-b border-slate-100"
+  }, React.createElement("th", {
+    className: "text-left px-2 py-1.5 font-medium"
+  }, "Categoria"), AJUSTES_MESES.map((mk, i) => React.createElement("th", {
+    key: mk,
+    className: "text-right px-1.5 py-1.5 font-medium"
+  }, mesesCurtos[i])))), React.createElement("tbody", null, catsOrc.map(c => React.createElement("tr", {
+    key: c,
+    className: "border-b border-slate-50"
+  }, React.createElement("td", {
+    className: `px-2 py-1 whitespace-nowrap ${/^Receitas/.test(c) ? 'text-emerald-700 font-medium' : 'text-slate-700'}`
+  }, c), AJUSTES_MESES.map(mk => {
+    const v = previa.orcamento[c][mk] || 0;
+    const atual = ((orcamentosAtuais || {})[c] || {})[mk];
+    return React.createElement("td", {
+      key: mk,
+      title: atual != null ? `Hoje: ${formatBRL(atual)}` : 'Hoje: sem orçamento',
+      className: `text-right px-1.5 py-1 pf-num ${atual != null && Math.abs(atual - v) >= 0.005 ? 'text-amber-700' : 'text-slate-600'}`
+    }, v ? formatInt(v) : '–');
+  }))), React.createElement("tr", {
+    className: "font-semibold text-slate-700 bg-slate-50"
+  }, React.createElement("td", {
+    className: "px-2 py-1.5"
+  }, "Total despesas"), AJUSTES_MESES.map(mk => React.createElement("td", {
+    key: mk,
+    className: "text-right px-1.5 py-1.5 pf-num"
+  }, formatInt(totalDespesas(mk)))))))), React.createElement("p", {
+    className: "text-[10px] text-slate-400 mt-1"
+  }, "Em laranja: muda o orçamento que já existe (passe o mouse para ver o valor de hoje)."))), React.createElement("div", {
+    className: "p-5 pt-3 border-t border-slate-100 flex gap-2"
+  }, React.createElement("button", {
+    onClick: onClose,
+    className: "flex-1 border border-slate-200 rounded-xl py-2.5 text-sm text-slate-600"
+  }, "Agora não"), React.createElement("button", {
+    onClick: () => onAplicar(blocos),
+    disabled: !blocos.cartao && !blocos.projecoes && !blocos.orcamento,
+    className: "flex-1 bg-emerald-600 disabled:bg-slate-200 text-onac rounded-xl py-2.5 text-sm font-medium"
+  }, "Aplicar"))));
 }
 function montarNovosLancamentos(dados, datas) {
   const {
@@ -18576,7 +19700,7 @@ function ConciliacaoTab({
   onSalvarTransferencias,
   gerenciarCategorias
 }) {
-  const contas = banco.contas || [];
+  const contas = contasBancarias(banco.contas);
   const itens = banco.itens || [];
   const nomesTransf = banco.transferencias || TRANSFERENCIAS_PADRAO;
   const [contaFiltro, setContaFiltro] = usePersistentState('conc:conta', 'todas');
@@ -19234,8 +20358,10 @@ function App({
     const lista = [...pendentes];
     lista.forEach(p => persist(p.key, p.value, p.setter));
   };
-  const addLancamentos = novos => persist('lancamentos', [...lancamentos, ...novos], setLancamentos);
-  const editLancamento = editado => persist('lancamentos', lancamentos.map(t => t.id === editado.id ? editado : t), setLancamentos);
+  const contaCartao = contaCartaoDe(contaCorrente.contas);
+  const naContaCartao = l => comContaCartao(l, contaCartao);
+  const addLancamentos = novos => persist('lancamentos', [...lancamentos, ...novos.map(naContaCartao)], setLancamentos);
+  const editLancamento = editado => persist('lancamentos', lancamentos.map(t => t.id === editado.id ? naContaCartao(editado) : t), setLancamentos);
   const toggleQuitado = t => persist('lancamentos', lancamentos.map(x => x.id === t.id ? {
     ...x,
     quitado: !x.quitado
@@ -19260,7 +20386,7 @@ function App({
     persist('lancamentos', lancamentos.filter(x => !set.has(x.id)), setLancamentos);
   };
   const editarVarios = editados => {
-    const mapa = new Map(editados.map(t => [t.id, t]));
+    const mapa = new Map(editados.map(t => [t.id, naContaCartao(t)]));
     persist('lancamentos', lancamentos.map(t => mapa.get(t.id) || t), setLancamentos);
   };
   const setOrcamento = (categoria, mk, valor) => {
@@ -19489,7 +20615,7 @@ function App({
         return l;
       }).filter(l => !(l.id === origem.id && l.valor <= 0.005));
       if (!destino) {
-        lista = [...lista, {
+        lista = [...lista, naContaCartao({
           id: uid(),
           tipo: 'pagar',
           descricao: `Cartão - ${nova}`,
@@ -19501,7 +20627,7 @@ function App({
             mk,
             categoria: nova
           }
-        }];
+        })];
       }
       mexeuContas = true;
     });
@@ -19525,7 +20651,7 @@ function App({
     }
   };
   const replicarCartaoEmContasPagar = (linhasPorCategoria, mk) => {
-    const novosLancamentos = linhasPorCategoria.map(l => ({
+    const novosLancamentos = linhasPorCategoria.map(l => naContaCartao({
       id: uid(),
       tipo: 'pagar',
       descricao: `Cartão - ${l.categoria}`,
@@ -19709,11 +20835,12 @@ function App({
           contaId: l.contaId || null,
           pagoEm: l.pagoEm || null
         });
+        const contaId = contaCartao && ehLancCartao(l) ? contaCartao.id : it.contaId;
         return comMesRef({
           ...l,
           ...extra,
           quitado: true,
-          contaId: it.contaId,
+          contaId,
           extratoId: it.id,
           pagoEm: it.data
         }, d.mesRef);
@@ -19834,7 +20961,7 @@ function App({
       if (a.mesRef) n.mesRef = a.mesRef;
       if (a.contaId) n.contaId = a.contaId;
       if (a.pagoEm) n.pagoEm = a.pagoEm;
-      return n;
+      return naContaCartao(n);
     });
     if (criados.length || (item.antes || []).length) persist('lancamentos', lista, setLancamentos);
     const itens = (contaCorrente.itens || []).map(x => x.id === item.id ? {
@@ -19946,6 +21073,55 @@ function App({
       reorganizacao: REORG_VERSAO
     }, setConfig);
     setReorgAberta(false);
+  };
+  const [ajustesAberto, setAjustesAberto] = useState(false);
+  const ajustesPendentes = config.ajustesAno !== AJUSTES_VERSAO;
+  const previaAjustes = useMemo(() => ajustesAberto ? previaAjustes2027(lancamentos, contaCorrente.contas || [], gruposCategorias) : null, [ajustesAberto, lancamentos, contaCorrente.contas]);
+  const aplicarAjustes = blocos => {
+    const prev = previaAjustes;
+    if (!prev) return;
+    let lista = lancamentos;
+    if (blocos.projecoes) lista = lista.map(prev.aplicarMudanca);
+    if (blocos.cartao) {
+      let conta = contaCartaoDe(contaCorrente.contas);
+      if (!conta) {
+        conta = {
+          id: uid(),
+          tipo: 'cartao',
+          chave: CONTA_CARTAO_CHAVE,
+          nome: 'Cartão de Crédito',
+          banco: 'Cartão',
+          saldo: 0,
+          saldoData: ''
+        };
+        salvarContaCorrente({
+          ...contaCorrente,
+          contas: [...(contaCorrente.contas || []), conta]
+        });
+      }
+      lista = lista.map(l => ehLancCartao(l) && l.contaId !== conta.id ? {
+        ...l,
+        contaId: conta.id
+      } : l);
+    }
+    if (lista !== lancamentos) persist('lancamentos', lista, setLancamentos);
+    if (blocos.orcamento) {
+      const orc = {
+        ...orcamentos
+      };
+      Object.entries(prev.orcamento).forEach(([cat, meses]) => {
+        orc[cat] = {
+          ...(orc[cat] || {}),
+          ...meses
+        };
+      });
+      persist('orcamentos', orc, setOrcamentos);
+    }
+    persist('config', {
+      ...config,
+      ajustesAno: AJUSTES_VERSAO
+    }, setConfig);
+    setAjustesAberto(false);
   };
   const [baixandoBackup, setBaixandoBackup] = useState(false);
   const diasSemBackup = config.ultimoBackup ? Math.floor((new Date(`${todayStr()}T12:00:00`) - new Date(`${config.ultimoBackup}T12:00:00`)) / 86400000) : null;
@@ -20082,6 +21258,17 @@ function App({
   }, "Nova organização de categorias: Moradia, Contas de Consumo, Internet, Contas de Telefone, Saúde, Presentes e Decoração e Manutenção Casa. Revise antes de aplicar."), React.createElement("button", {
     onClick: () => setReorgAberta(true),
     className: "font-semibold bg-sky-600 text-white px-3 py-1.5 rounded-lg"
+  }, "Revisar")), !loading && tab === 'dashboard' && ajustesPendentes && React.createElement("div", {
+    className: "mb-4 flex flex-wrap items-center gap-3 bg-sky-50 border border-sky-100 text-sky-800 text-xs rounded-xl px-3 py-2.5"
+  }, React.createElement(Icon, {
+    name: "Sparkles",
+    size: 14,
+    className: "shrink-0"
+  }), React.createElement("span", {
+    className: "flex-1 min-w-[200px]"
+  }, "Ajustes de ", AJUSTES_ANO, " prontos para revisar: conta Cartão de Crédito, projeções iguais a janeiro e orçamento do ano mês a mês."), React.createElement("button", {
+    onClick: () => setAjustesAberto(true),
+    className: "font-semibold bg-sky-600 text-white px-3 py-1.5 rounded-lg"
   }, "Revisar")), !loading && tab === 'dashboard' && (diasSemBackup === null || diasSemBackup >= 30) && React.createElement("div", {
     className: "mb-4 flex flex-wrap items-center gap-3 bg-amber-50 border border-amber-100 text-amber-800 text-xs rounded-xl px-3 py-2.5"
   }, React.createElement(Icon, {
@@ -20126,7 +21313,7 @@ function App({
     onSetOrcamento: setOrcamento,
     config: config,
     onSetSaldoInicial: setSaldoInicial,
-    contas: contaCorrente.contas || [],
+    contas: contasBancarias(contaCorrente.contas),
     itensExtrato: contaCorrente.itens || [],
     pendentesExtrato: pendentesExtrato,
     onIrConciliacao: () => setTab('conciliacao')
@@ -20198,7 +21385,8 @@ function App({
     onReceberEmprestimo: receberEmprestimo
   }), tab === 'financiamento' && React.createElement(FinanciamentoTab, {
     dados: financiamento,
-    onSave: salvarFinanciamento
+    onSave: salvarFinanciamento,
+    lancamentos: lancamentos
   }), tab === 'metas' && React.createElement(MetasTab, {
     metas: metas,
     onAdd: addMeta,
@@ -20218,7 +21406,8 @@ function App({
     onBaixarBackup: baixarBackup,
     baixandoBackup: baixandoBackup,
     ultimoBackup: config.ultimoBackup,
-    onReorganizar: () => setReorgAberta(true)
+    onReorganizar: () => setReorgAberta(true),
+    onAjustesAno: () => setAjustesAberto(true)
   }))), !loading && React.createElement("nav", {
     className: "sm:hidden fixed bottom-0 inset-x-0 z-20 bg-card border-t border-slate-200 shadow-[0_-4px_16px_rgba(0,0,0,0.06)]",
     style: {
@@ -20311,6 +21500,11 @@ function App({
     previa: previaReorg,
     onClose: () => setReorgAberta(false),
     onAplicar: aplicarReorganizacao
+  }), ajustesAberto && previaAjustes && React.createElement(AjustesAnoModal, {
+    previa: previaAjustes,
+    orcamentosAtuais: orcamentos,
+    onClose: () => setAjustesAberto(false),
+    onAplicar: aplicarAjustes
   }));
 }
 function traduzErroLogin(e) {
